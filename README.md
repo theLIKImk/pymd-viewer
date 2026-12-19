@@ -1,5 +1,5 @@
 # Python的markdown查看器  
-是的，就只是查看器,能和webview2混合使用
+是的，就只是查看器,能和webview2混合使用,且支持打印的轻量级查看器
 
 > [!TIP] 
 > 使用AI编写
