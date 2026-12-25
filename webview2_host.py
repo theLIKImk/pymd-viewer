@@ -40,6 +40,11 @@ class _ComObj(ctypes.Structure):
     _fields_ = [('lpVtbl', ctypes.c_void_p), ('ref', ctypes.c_long)]
 
 
+# 原生 COM 指针不计入 Python 引用计数。异步创建过程中即使标签已关闭，
+# 也必须保留 vtable 及 ctypes 回调，直到原生调用方 Release。
+_pinned_handlers = {}
+
+
 class _Handler:
     """手工实现的 COM 回调对象（IUnknown + 一个 Invoke 方法）。"""
 
@@ -65,7 +70,7 @@ class _Handler:
         except Exception:
             return E_NOINTERFACE
         if g == self._iid or g == IID_IUNKNOWN:
-            self._obj.ref += 1
+            self._add_ref(this)
             ppv[0] = this
             return S_OK
         ppv[0] = None
@@ -73,10 +78,13 @@ class _Handler:
 
     def _add_ref(self, this):
         self._obj.ref += 1
+        _pinned_handlers[self.ptr] = self
         return self._obj.ref
 
     def _release(self, this):
         self._obj.ref -= 1
+        if self._obj.ref == 1:
+            _pinned_handlers.pop(self.ptr, None)
         return self._obj.ref
 
 
@@ -161,7 +169,7 @@ def _get_loader():
         lp = loader_path()
         if not lp:
             raise OSError('WebView2Loader.dll not found')
-        _loader = ctypes.CDLL(lp)
+        _loader = ctypes.WinDLL(lp)
         fn = _loader.CreateCoreWebView2EnvironmentWithOptions
         fn.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p]
         fn.restype = HRESULT
@@ -190,20 +198,12 @@ def _env_done(this, result, env_ptr):
     global _env, _env_creating
     _env_creating = False
     if result == S_OK and env_ptr:
-        try:
-            _com_addref(env_ptr)
-        except Exception:
-            pass
+        _com_addref(env_ptr)
         _env = env_ptr
-        waiters = list(_env_waiters)
-        del _env_waiters[:]
-        for cb in waiters:
-            try:
-                cb(_env)
-            except Exception:
-                if os.environ.get('MDVIEWER_WV2_DEBUG'):
-                    import traceback
-                    traceback.print_exc()
+    waiters = list(_env_waiters)
+    _env_waiters.clear()
+    for cb in waiters:
+        cb(_env)
     return S_OK
 
 
@@ -234,11 +234,13 @@ class WebView2Host:
     """把一个 WebView2 控件挂到给定父 HWND 下。所有方法需在创建它的线程（UI 线程）调用。
     创建后需持续运行消息循环（tkinter mainloop 即可），初始化完成时回调 on_ready(self)。"""
 
-    def __init__(self, parent_hwnd, user_data_dir, on_ready=None, on_message=None):
+    def __init__(self, parent_hwnd, user_data_dir, on_ready=None, on_message=None, dispatch=None):
         self.parent_hwnd = parent_hwnd
         self.user_data_dir = user_data_dir
         self.on_ready = on_ready
         self.on_message = on_message
+        self._dispatch = dispatch
+        self._message_token = None
         self.env = None
         self.controller = None
         self.webview = None
@@ -250,6 +252,18 @@ class WebView2Host:
         self._visible = False
         self._failed = False
         self._create_controller()
+
+    def _notify(self, callback, *args):
+        if self._closed or callback is None:
+            return
+        if self._dispatch:
+            self._dispatch(self._deliver, (callback, args))
+        else:
+            self._deliver(callback, args)
+
+    def _deliver(self, callback, args):
+        if not self._closed:
+            callback(*args)
 
     def _create_controller(self):
         try:
@@ -264,7 +278,8 @@ class WebView2Host:
         try:
             if self._closed or self._failed:
                 return
-            if not ctypes.windll.user32.IsWindow(self.parent_hwnd):
+            if not env or not ctypes.windll.user32.IsWindow(ctypes.c_void_p(self.parent_hwnd)):
+                self._failed = True
                 return
             self.env = env
             h = _Handler(IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, INVOKE3,
@@ -282,7 +297,10 @@ class WebView2Host:
 
     def _controller_created(self, this, result, ctrl_ptr):
         try:
-            if result != S_OK or not ctrl_ptr or self._closed:
+            if result == S_OK and ctrl_ptr and self._closed:
+                _method(ctrl_ptr, 21, HRESULT)(ctrl_ptr)
+                return S_OK
+            if result != S_OK or not ctrl_ptr:
                 self._failed = True
                 return S_OK
             self.controller = ctrl_ptr
@@ -305,6 +323,7 @@ class WebView2Host:
                         _method(st.value, idx, HRESULT, ctypes.c_int)(st.value, val)
                     except Exception:
                         pass
+                _com_release(st.value)
             # add_WebMessageReceived (31)
             if self.on_message is not None:
                 hm = _Handler(IID_ICoreWebView2WebMessageReceivedEventHandler, INVOKE_MSG,
@@ -312,7 +331,8 @@ class WebView2Host:
                 self._handlers.append(hm)
                 tok = ctypes.c_int64()
                 add = _method(self.webview, 31, HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64))
-                add(self.webview, hm.ptr, ctypes.byref(tok))
+                if add(self.webview, hm.ptr, ctypes.byref(tok)) == S_OK:
+                    self._message_token = tok.value
             self._ready = True
             if self._bounds[2] > 0 and self._bounds[3] > 0:
                 self.set_bounds(*self._bounds)
@@ -320,11 +340,7 @@ class WebView2Host:
             if self._html_pending is not None:
                 html, self._html_pending = self._html_pending, None
                 self.load_html(html)
-            if self.on_ready:
-                try:
-                    self.on_ready(self)
-                except Exception:
-                    pass
+            self._notify(self.on_ready, self)
         except Exception:
             self._failed = True
             if os.environ.get('MDVIEWER_WV2_DEBUG'):
@@ -333,16 +349,16 @@ class WebView2Host:
         return S_OK
 
     def _msg_received(self, this, sender, args):
+        if self._closed or not args:
+            return S_OK
+        msg = ctypes.c_wchar_p()
         try:
-            # ICoreWebView2WebMessageReceivedEventArgs: TryGetWebMessageAsString (index 2)
             get = _method(args, 2, HRESULT, ctypes.POINTER(ctypes.c_wchar_p))
-            msg = ctypes.c_wchar_p()
             if get(args, ctypes.byref(msg)) == S_OK and msg.value:
-                cb = self.on_message
-                if cb:
-                    cb(msg.value)
-        except Exception:
-            pass
+                self._notify(self.on_message, msg.value)
+        finally:
+            if msg:
+                ctypes.windll.ole32.CoTaskMemFree(ctypes.cast(msg, ctypes.c_void_p))
         return S_OK
 
     # ---------- 对外方法 ----------
@@ -355,6 +371,8 @@ class WebView2Host:
         return self._failed
 
     def load_html(self, html):
+        if self._closed:
+            return
         if not self._ready:
             self._html_pending = html
             return
@@ -364,15 +382,21 @@ class WebView2Host:
         except Exception:
             pass
 
+    def set_font_size(self, points):
+        """直接更新 HTML 字号，保留折叠状态与控制器。"""
+        if not self.ready:
+            return
+        script = "document.body.style.fontSize='%dpx'" % int(points)
+        execute = _method(self.webview, 26, HRESULT, ctypes.c_wchar_p, ctypes.c_void_p)
+        execute(self.webview, script, None)
+
     def set_bounds(self, x, y, w, h):
         self._bounds = (x, y, w, h)
         if not self._ready or not self.controller:
             return
         try:
-            # RECT 为 16 字节结构体：Win64 ABI 下按引用传递，这里直接传 RECT* 以避免 ctypes 结构体按值布局差异
-            fn = _method(self.controller, 3, HRESULT, ctypes.POINTER(RECT))   # put_Bounds
-            r = RECT(int(x), int(y), int(x + w), int(y + h))
-            fn(self.controller, ctypes.byref(r))
+            fn = _method(self.controller, 3, HRESULT, RECT)
+            fn(self.controller, RECT(int(x), int(y), int(x + w), int(y + h)))
         except Exception:
             pass
 
@@ -390,19 +414,22 @@ class WebView2Host:
         if self._closed:
             return
         self._closed = True
-        try:
-            if self.controller:
-                fn = _method(self.controller, 21, HRESULT)             # Close
-                fn(self.controller)
-                _com_release(self.controller)
-        except Exception:
-            pass
-        try:
-            if self.webview:
-                _com_release(self.webview)
-        except Exception:
-            pass
         self._ready = False
-        self.controller = None
-        self.webview = None
-        self.env = None
+        self.on_ready = self.on_message = self._dispatch = None
+        self._html_pending = None
+        if self._start_with_env in _env_waiters:
+            _env_waiters.remove(self._start_with_env)
+        try:
+            if self.webview and self._message_token is not None:
+                remove = _method(self.webview, 32, HRESULT, ctypes.c_int64)
+                remove(self.webview, self._message_token)
+                self._message_token = None
+        finally:
+            try:
+                if self.controller:
+                    _method(self.controller, 21, HRESULT)(self.controller)
+            finally:
+                _com_release(self.webview)
+                _com_release(self.controller)
+                self.controller = self.webview = self.env = None
+                self._handlers.clear()

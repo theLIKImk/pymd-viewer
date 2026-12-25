@@ -87,4 +87,7 @@ for f in (r'D:\Netdisk\程序\deepseektui\Notepad4-ML-docs\技术文档-0.1.md',
         break
 
 print('FAILS:', fails)
-sys.exit(1 if fails else 0)
+if __name__ == '__main__':
+    sys.exit(1 if fails else 0)
+elif fails:
+    raise AssertionError('%d parser checks failed' % fails)

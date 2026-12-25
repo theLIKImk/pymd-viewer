@@ -8,6 +8,7 @@ mdviewer.py —— Windows 风格的只读 Markdown 查看器（Python 3 + tkint
 - 可选依赖：Pillow（显示 jpg/webp 图片、工具栏图标）
 """
 import ctypes
+import gc
 import json
 import os
 import re
@@ -15,7 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
+import tkinter as _tkinter_mod
 import webbrowser
 from html import escape as _html_escape
 from tkinter import filedialog, font as tkfont, messagebox, ttk
@@ -37,7 +40,7 @@ except Exception:  # Pillow 未安装时仍可运行
     HAS_PIL = False
 
 APP_NAME = 'pymd viewer'
-APP_VERSION = '1.0'
+APP_VERSION = '1.1.0'
 
 
 def app_base_dir():
@@ -65,6 +68,7 @@ DEFAULTS = {
     'last_dir': '',
     'geometry': '',
     'restore_pos': True,                   # 记忆上次查看位置
+    'outline_width': 220,
     'outline_visible': True,               # 左侧标题索引是否显示
     'html_webview': False,                 # 使用 WebView2 渲染 HTML 块（实验性，默认关闭）
     'lang': 'zh',                          # 界面语言 zh / en
@@ -285,6 +289,13 @@ def read_text(path):
     return raw.decode('utf-8', 'replace')
 
 
+def load_document(path):
+    # 工作线程只处理文件和解析结果，不访问 Tk 对象。
+    mtime = os.path.getmtime(path)
+    text = read_text(path)
+    return parse(text), text.count('\n') + 1, mtime
+
+
 def highlight(code, lang=''):
     """返回 [(文本, 类型)]，类型 ∈ kw/str/num/com/''"""
     out, i, n = [], 0, len(code)
@@ -415,13 +426,29 @@ def _is_url(s):
     return bool(re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]+:', s))
 
 
+_FONT_FAMS = None
+_FONT_FAMS_ROOT = None
+
+
 def pick_font(names, default='Microsoft YaHei UI'):
-    """从逗号分隔的字体名中选第一个已安装的"""
-    fams = set(tkfont.families())
+    """从逗号分隔的字体名中选第一个已安装的；字体族列表按 root 进程级缓存（枚举一次约 0.3ms+，渲染热点）"""
+    global _FONT_FAMS, _FONT_FAMS_ROOT
+    root = _default_root()
+    if _FONT_FAMS is None or root is not _FONT_FAMS_ROOT:
+        try:
+            _FONT_FAMS = set(tkfont.families())
+        except Exception:
+            _FONT_FAMS = set()
+        _FONT_FAMS_ROOT = root
+    fams = _FONT_FAMS
     for n in (x.strip() for x in names.split(',') if x.strip()):
         if n in fams:
             return n
     return default
+
+
+def _default_root():
+    return getattr(_tkinter_mod, '_default_root', None)
 
 
 
@@ -565,23 +592,16 @@ def _html_code(lang, code):
 
 def expand_html_block(html, base_dir, app=None):
     """把 <details> 块内部的 Markdown 内容（列表/表格/粗体等）转换成 HTML。"""
-    pat = re.compile(r'<details\b[^>]*>.*?</details>', re.S | re.I)
-
-    def repl(m):
-        chunk = m.group(0)
-        mm = re.match(r'(<details\b[^>]*>)(\s*<summary\b.*?</summary>)(.*)(</details>)\s*$', chunk, re.S | re.I)
-        if not mm:
-            return chunk
-        opening, summary, body, closing = mm.groups()
-        if not body.strip():
-            return opening + summary + body + closing
-        inner = _html_blocks(parse(body), base_dir, app)
-        return opening + summary + '\n' + inner + '\n' + closing
-
-    try:
-        return pat.sub(repl, html)
-    except Exception:
+    # mdparse 已按配对的结束标签收集整个块，递归解析正文可保留嵌套折叠。
+    match = re.fullmatch(r'(\s*<details\b[^>]*>)(\s*<summary\b[^>]*>.*?</summary\s*>)?'
+                         r'(.*)(</details\s*>\s*)', html, re.S | re.I)
+    if not match:
         return html
+    opening, summary, body, closing = match.groups()
+    if not body.strip():
+        return html
+    inner = _html_blocks(parse(body.strip('\r\n')), base_dir, app)
+    return opening + (summary or '') + '\n' + inner + '\n' + closing
 
 
 def _html_blocks(blocks, base_dir, app=None):
@@ -713,6 +733,27 @@ blockquote { margin: 6px 0; padding: 4px 10px; border-left: 4px solid %(quote_ba
     ev.preventDefault();
     post('link:' + href);
   }, true);
+  var lastTouchY;
+  document.addEventListener('touchstart', function(ev){
+    lastTouchY = ev.touches.length === 1 ? ev.touches[0].clientY : null;
+  }, {passive:true});
+  document.addEventListener('touchmove', function(ev){
+    if (lastTouchY == null || ev.touches.length !== 1 || !ev.isTrusted) return;
+    var y = ev.touches[0].clientY;
+    var dy = lastTouchY - y;
+    lastTouchY = y;
+    var root = document.scrollingElement;
+    if ((dy > 0 && root.scrollTop + root.clientHeight < root.scrollHeight - 1) ||
+        (dy < 0 && root.scrollTop > 0)) return;
+    ev.preventDefault();
+    post('pan:' + Math.round(dy * (window.devicePixelRatio || 1)));
+  }, {passive:false});
+  document.addEventListener('wheel', function(ev){
+    if (ev.ctrlKey && ev.isTrusted && ev.deltaY) {
+      ev.preventDefault();
+      post(ev.deltaY < 0 ? 'zoom:+' : 'zoom:-');
+    }
+  }, {passive:false});
   document.addEventListener('toggle', function(){ setTimeout(send, 30); }, true);
   if (window.ResizeObserver && document.body) { try { new ResizeObserver(send).observe(document.body); } catch(e){} }
   window.addEventListener('load', send);
@@ -727,6 +768,8 @@ blockquote { margin: 6px 0; padding: 4px 10px; border-left: 4px solid %(quote_ba
 
 def build_print_html(blocks, base_dir, title, app=None):
     body = _html_blocks(blocks, base_dir, app)
+    # 打印副本展开折叠内容，不改变阅读窗口的状态。
+    body = re.sub(r'<details\b(?![^>]*\sopen\b)', '<details open', body, flags=re.I)
     return ('<!DOCTYPE html>\n<html lang="zh-CN"><head><meta charset="utf-8"><title>%s</title>'
             '<style>%s</style></head><body><div class="page">%s</div></body></html>'
             % (_html_escape(title or ''), _PRINT_CSS, body))
@@ -765,18 +808,25 @@ class DocView(ttk.Frame):
     def __init__(self, master, app):
         super().__init__(master)
         self.app = app
+        self.workspace = next(ws for ws in app._workspaces if ws.page_area is master)
         self.th = app.colors
+        self._owner = self
+        self._fonts = {}
+        self._font_styles = {}
+        self._fits = {}
+        self._font_zoom = self.workspace.zoom_delta
         self.text = tk.Text(self, wrap='word', state='normal', cursor='arrow',
                             spacing1=2, spacing3=2, exportselection=True, bd=0, highlightthickness=0)
         self.vsb = ttk.Scrollbar(self, orient='vertical', command=self.text.yview)
-        self.text.configure(yscrollcommand=self.vsb.set)
+        self._deferred = {}
+        self._visible_frames = {}
+        self.text.configure(yscrollcommand=self._on_yview)
         self.vsb.pack(side='right', fill='y')
         self.text.pack(side='left', fill='both', expand=True)
         self._readonly(self.text)
-        self.text.bind('<Enter>', self._on_enter)
-        self.text.bind('<Configure>', lambda e: self._layout_rules())
-        self.text.bind('<Control-MouseWheel>',
-                       lambda e: app.zoom(1 if e.delta > 0 else -1))
+        self._bind_wheel(self.text)
+        self.text.bind('<Configure>', self._resize)
+        self.text.bind('<Map>', self._mapped)
         self._rules, self._images, self._anchors, self._links = [], [], {}, []
         self.outline = []
         self._wv_hosts = []
@@ -785,8 +835,39 @@ class DocView(ttk.Frame):
         self._rendering = False
         self.bg_ctx = None
         self._pending_frac = None
+        self._load = None
+        self._pending_anchor = None
+        self._jobs = {}
+        self._wheel_acc = 0
+        self._tag_commands = []
+        self._has_content = False
+
+    def _later(self, name, delay, callback):
+        old = self._jobs.pop(name, None)
+        if old:
+            self.after_cancel(old)
+
+        def run():
+            self._jobs.pop(name, None)
+            callback()
+
+        self._jobs[name] = self.after(delay, run) if delay else self.after_idle(run)
+
+    def _mapped(self, event):
+        self.apply_font_zoom()
+        if self._last_w is None:
+            self._later('resize', 0, self._layout_rules)
+        self._later('viewport', 0, self._populate_visible)
+
+    def _resize(self, event):
+        self._later('resize', 140 if self._has_content else 0, self._layout_rules)
 
     def destroy(self):
+        if self._load:
+            self._load.cancel()
+        for job in self._jobs.values():
+            self.after_cancel(job)
+        self._jobs.clear()
         for h in getattr(self, '_wv_hosts', []) or []:
             try:
                 h.close()
@@ -800,17 +881,55 @@ class DocView(ttk.Frame):
     def px(self):
         return float(self.text.tk.call('tk', 'scaling')) / (96.0 / 72.0)
 
+    def _point_size(self, ratio=1, offset=0):
+        return max(8, round((self.app.settings['font_size'] + self.workspace.zoom_delta) * ratio) + offset)
+
+    def _font(self, code=False, bold=False, italic=False, ratio=1, offset=0):
+        # 同一文档中的标签、链接及嵌入控件共享少量 Tk 命名字体。
+        owner = self._owner
+        key = (code, bold, italic, ratio, offset)
+        if key not in owner._fonts:
+            family = pick_font(self.app.settings['code_font' if code else 'body_font'])
+            font = tkfont.Font(root=self.text, family=family, size=self._point_size(ratio, offset),
+                               weight='bold' if bold else 'normal', slant='italic' if italic else 'roman')
+            owner._fonts[key] = font
+            owner._font_styles[str(font)] = (bold, code)
+        return owner._fonts[key]
+
+    def _style_of(self, tag):
+        name = str(self.text.tag_cget(tag, 'font'))
+        return self._owner._font_styles.get(name, (False, False))
+
+    def apply_font_zoom(self):
+        if self._font_zoom == self.workspace.zoom_delta:
+            return
+        self._font_zoom = self.workspace.zoom_delta
+        if not self._has_content:
+            return
+        # Tk Text 会自动保留顶端字符，避免 yview_moveto 触发整篇高度测量。
+        for (_, _, _, ratio, offset), font in self._fonts.items():
+            size = self._point_size(ratio, offset)
+            if font.cget('size') != size:
+                font.configure(size=size)
+        for host in self._wv_hosts:
+            if host.ready:
+                host.set_font_size(self._point_size())
+        self._later('fit', 0, self._fit_visible)
+
+    def _fit_visible(self):
+        for fit in tuple(self._fits.values()):
+            fit()
+        self._populate_visible()
+
     # ----- 标签（tag）工厂 -----
     def _tag(self, role='body', bold=False, italic=False, strike=False, code=False,
              indent=0, hang=0, block=False, spacing=None, fg=None, bg=None):
         key = (role, bold, italic, strike, code, indent, hang, block, spacing, fg, bg)
         if key in self._tags:
             return self._tags[key]
-        th, s = self.th, self.app.settings
-        size = s['font_size'] + self.app.zoom_delta
+        th, ratio = self.th, 1
         if len(role) == 2 and role[0] == 'h' and role[1].isdigit():
             ratio, bold = self.HEAD[int(role[1])]
-            size = max(8, round(size * ratio))
             fg = fg or (th['heading'] if role in ('h1', 'h2') else th['fg'])
         elif role == 'quote':
             bg = bg or th['quote_bg']
@@ -819,13 +938,12 @@ class DocView(ttk.Frame):
         if code:
             bg = bg or th['code_bg']
             fg = fg or th['code_fg']
-        fam = s['code_font'] if code else s['body_font']
-        fam = pick_font(fam)
-        fnt = (fam, max(8, size))
-        if bold:
-            fnt += ('bold',)
-        if italic:
-            fnt += ('italic',)
+        # 分隔线的字符数按宽度计算，缩放时保持其尺寸以免折行。
+        if role == 'hr':
+            fnt = (pick_font(self.app.settings['body_font']), self.app.settings['font_size'],
+                   'bold' if bold else 'normal')
+        else:
+            fnt = self._font(code, bold, italic, ratio)
         px = self.px
         name = 't%d' % len(self._tags)
         opts = {'font': fnt, 'foreground': fg or th['fg']}
@@ -851,6 +969,25 @@ class DocView(ttk.Frame):
 
     # ----- 入口 -----
     def render(self, blocks, base_dir):
+        self.blocks = blocks
+        self.base_dir = base_dir
+        if blocks is None or self.text.winfo_width() <= 1:
+            self._last_w = None
+            return
+        for name in ('render', 'viewport', 'webview', 'wheel', 'fit'):
+            if name in self._jobs:
+                self.after_cancel(self._jobs.pop(name))
+        self._wheel_acc = 0
+        self._font_zoom = self.workspace.zoom_delta
+        self._fonts.clear()
+        self._font_styles.clear()
+        self._fits.clear()
+        self._deferred.clear()
+        self._visible_frames.clear()
+        self._last_w = self.text.winfo_width()
+        self._rule_cache = {}
+        self._lazy = len(blocks) >= 100
+        self._has_content = True
         self._rendering = True
         for h in getattr(self, '_wv_hosts', []):
             try:
@@ -858,16 +995,17 @@ class DocView(ttk.Frame):
             except Exception:
                 pass
         self._wv_hosts = []
+        self._wv_pending = []
+        self._wv_pump = False
         t = self.text
         t.configure(state='normal')
-        for w in t.window_names():
-            try:
-                t.nametowidget(w).destroy()
-            except Exception:
-                pass
-        t.delete('1.0', 'end')
-        for tg in t.tag_names():
-            t.tag_delete(tg)
+        self._destroy_embeds_fast(t)
+        tags = [tag for tag in t.tag_names() if tag != 'sel']
+        if tags:
+            t.tag_delete(*tags)
+        for command in self._tag_commands:
+            t.deletecommand(command)
+        self._tag_commands.clear()
         self._rules, self._images, self._anchors, self._links, self._tags = [], [], {}, [], {}
         self.outline = []
         self.base_dir = base_dir
@@ -879,35 +1017,82 @@ class DocView(ttk.Frame):
                     inactiveselectbackground=self.th['sel'])
         if not blocks:
             self._ins(T('（空文档）'), [self._tag('muted')])
-        for b in blocks:
-            self._block(b, 0, False)
-        t.configure(state='normal')
-        t.edit_modified(False)
-        self._readonly(t)
-        self._rendering = False
-        t.after_idle(self._layout_rules)
+        self._render_iter = iter(blocks)
+        self._render_next()
+
+    def _render_next(self):
+        if not self._rendering:
+            return
+        deadline = time.perf_counter() + 0.007
+        try:
+            for block in self._render_iter:
+                self._block(block, 0, False)
+                if time.perf_counter() >= deadline:
+                    self._later('render', 2, self._render_next)
+                    return
+        finally:
+            if 'render' not in self._jobs:
+                self._rendering = False
+        self._render_iter = None
+        if self._pending_anchor:
+            anchor, self._pending_anchor = self._pending_anchor, None
+            self.jump_anchor(anchor)
+        self.text.edit_modified(False)
+        self._later('position', 0, self._apply_pending)
+        self._later('viewport', 0, self._populate_visible)
+        ws = self.workspace
+        if ws.active and ws.active.get('view') is self:
+            ws.refresh_outline(self)
+
+    def _destroy_embeds_fast(self, t):
+        """清理嵌入控件与内容：先把 window 从行中 detach（window='') 再删全文，
+        最后分帧销毁摘下的部件树（直接逐个 destroy 是 O(n²)，1200 块实测 9s+ 冻结）。"""
+        olds = [t.nametowidget(w) for w in t.window_names()]
+        for _k, _v, index in t.dump('1.0', 'end', window=True, text=False, tag=False):
+            try:
+                t.window_configure(index, window='')
+            except Exception:
+                pass
+        t.delete('1.0', 'end')
+        if olds:
+            self._doomed = getattr(self, '_doomed', [])
+            self._doomed.extend(olds)
+            if 'cleanup' not in self._jobs:
+                self._pump_doomed()
+
+    def _pump_doomed(self):
+        """分帧销毁旧控件，每次最多 2ms / 12 个。"""
+        doomed = getattr(self, '_doomed', None)
+        if not doomed:
+            return
+        deadline = time.perf_counter() + 0.002
+        n = 0
+        while doomed and n < 12 and time.perf_counter() < deadline:
+            w = doomed.pop()
+            n += 1
+            try:
+                if w.winfo_exists():
+                    w.destroy()
+            except Exception:
+                pass
+        if doomed:
+            self._later('cleanup', 8, self._pump_doomed)
 
     def _layout_rules(self):
-        """窗口尺寸变化：首次拿到真实宽度后重渲染一次，让分割线填满；之后宽度变化超过 40px 再重渲染。"""
         w = self.text.winfo_width()
-        if w <= 1:
+        if w <= 1 or getattr(self, 'blocks', None) is None:
             return
-        if self._rendering or getattr(self, 'blocks', None) is None:
-            return
-        if self._last_w is None or abs(w - self._last_w) > 40:
-            self._last_w = w
-            pf = getattr(self, '_pending_frac', None)
-            frac = pf if pf is not None else self.top_fraction()
-            self._rendering = True
-            try:
-                self.render(self.blocks, self.base_dir)
-            finally:
-                self._rendering = False
-            self.restore(frac)
+        if self._last_w is None or abs(w - self._last_w) > 8:
+            if self._has_content:
+                self.restore(self.top_fraction())
+            self.render(self.blocks, self.base_dir)
 
     # ----- 块级 -----
     def _block(self, b, indent, quote):
         kind = b[0]
+        if self._lazy and kind in ('quote', 'code', 'table') and self.text.index('end-1c').endswith('.0'):
+            self._defer_embed(b, indent, quote)
+            return
         if kind == 'h':
             level, inl = b[1], b[2]
             tg = self._tag('h%d' % level, indent=indent, block=True, spacing=(16 if level <= 2 else 12, 6))
@@ -948,7 +1133,10 @@ class DocView(ttk.Frame):
         ch = '━' if bold else '─'
         tg = self._tag('hr', indent=indent, block=True, spacing=(6, 6), bold=bold,
                        fg=self.th['hr'] if bold else self.th['head_hr'])
-        n = self._rule_len(tg, indent, ch)
+        key = (tg, indent, ch)
+        if key not in self._rule_cache:
+            self._rule_cache[key] = self._rule_len(tg, indent, ch)
+        n = self._rule_cache[key]
         self._ins(ch * n + '\n', [tg])
 
     def _rule_len(self, tg, indent, ch='─'):
@@ -963,19 +1151,79 @@ class DocView(ttk.Frame):
 
     def _avail_px(self, indent):
         px = self.px
-        self.text.update_idletasks()
         w = self.text.winfo_width()
         if w <= 1:
             w = 900
         return max(220, w - 2 * self.px_pad - int(indent * px) - 14)
 
-    def _new_embed(self, indent, bg, bar_color=None, pad=(12, 8)):
+    def _defer_embed(self, block, indent, quote):
+        # 用空行预留高度。每块始终占一个逻辑行，增删嵌入窗口不会改变行号。
+        kind = block[0]
+        line = max(10, self.app.settings['font_size'] + self.workspace.zoom_delta) * self.px * 1.6
+        if kind == 'table':
+            height = (len(block[3]) + 1) * (line + 10 * self.px)
+        elif kind == 'code':
+            height = (block[2].rstrip('\n').count('\n') + 1 + bool(block[1])) * line + 24 * self.px
+        else:
+            height = max(2, len(block[1])) * line + 16 * self.px
+        row = int(self.text.index('end-1c').split('.')[0])
+        spacing = max(0, int((height - line) / self.px))
+        tag = self._tag(block=True, spacing=(4, spacing + 6))
+        self._deferred[row] = (block, indent, quote, tag, int(height))
+        self._ins('\n', [tag])
+
+    def _on_yview(self, first, last):
+        self.vsb.set(first, last)
+        if self._deferred and 'viewport' not in self._jobs:
+            self._later('viewport', 0, self._populate_visible)
+
+    def _populate_visible(self):
+        if not self._deferred or not self.text.winfo_ismapped():
+            return
+        t = self.text
+        start = int(t.index('@0,0').split('.')[0])
+        end = int(t.index('@0,%d' % t.winfo_height()).split('.')[0])
+        deadline = time.perf_counter() + .006
+        # 保留附近的块，以免来回小幅滚动时反复创建控件。
+        for row, frame in list(self._visible_frames.items()):
+            if start - 60 <= row <= end + 60:
+                continue
+            index = '%d.0' % row
+            t.window_configure(index, window='')
+            t.delete(index)
+            t.tag_add(self._deferred[row][3], index, index + '+1c')
+            del self._visible_frames[row]
+            frame.destroy()
+            if time.perf_counter() >= deadline:
+                self._later('viewport', 2, self._populate_visible)
+                return
+
+        for row in range(start, end + 1):
+            if row not in self._deferred or row in self._visible_frames:
+                continue
+            block, indent, quote, tag, height = self._deferred[row]
+            index = '%d.0' % row
+            frame = tk.Frame(t, bg=self.th['bg'], width=self._avail_px(indent), height=height)
+            self._visible_frames[row] = frame
+            t.tag_remove(tag, index, index + '+1c')
+            t.window_create(index, window=frame)
+            if block[0] == 'table':
+                self._table(block, indent, quote, frame)
+            elif block[0] == 'code':
+                self._code(block[1], block[2], indent, quote, frame)
+            else:
+                self._quote(block, indent, frame)
+            if time.perf_counter() >= deadline:
+                self._later('viewport', 2, self._populate_visible)
+                return
+
+    def _new_embed(self, indent, bg, bar_color=None, pad=(12, 8), frame=None):
         """创建固定宽度的嵌入容器：外层 outer（宽=可用宽度）→ holder → [spacer][竖条][content→inner Text]。
         返回 (outer, holder, inner, content)。"""
         px, th = self.px, self.th
         avail = self._avail_px(indent)
         bg_ctx = getattr(self, 'bg_ctx', None) or th['bg']
-        outer = tk.Frame(self.text, bg=bg_ctx, bd=0, highlightthickness=0)
+        outer = frame or tk.Frame(self.text, bg=bg_ctx, bd=0, highlightthickness=0)
         holder = tk.Frame(outer, bg=bg, bd=0, highlightthickness=0)
         holder.pack(fill='both', expand=True)
         tk.Frame(holder, bg=bg_ctx, width=int(indent * px), bd=0, highlightthickness=0).pack(side='left', fill='y')
@@ -988,43 +1236,46 @@ class DocView(ttk.Frame):
         inner = tk.Text(content, wrap='word', bg=bg, fg=th['fg'], bd=0, highlightthickness=0,
                         relief='flat', height=1, cursor='arrow',
                         padx=int(pad[0] * px), pady=int(pad[1] * px), spacing1=1, spacing3=1)
-        inner.configure(font=(pick_font(self.app.settings['body_font']),
-                              max(8, self.app.settings['font_size'] + self.app.zoom_delta)))
+        inner.configure(font=self._font())
         inner.pack(fill='both', expand=True)
-        outer.configure(width=avail, height=max(20, int(24 * px)))
         outer.pack_propagate(False)
-        self.text.window_create('end', window=outer, padx=0, pady=0)
+        if frame is None:
+            outer.configure(width=avail, height=max(80, int(80 * px)))
+            self._embed(outer)
         self._bind_wheel(inner)
         return outer, holder, inner, content
 
     def _finish_embed(self, outer, holder, inner, content):
-        """按 inner 的实际显示行数设定容器高度，让整块尺寸贴合内容。"""
-        try:
-            inner.configure(state='normal')
-            outer.update_idletasks()
-            w = inner.winfo_width()
-            if w <= 1:
-                lines = int(inner.index('end-1c').split('.')[0])
-            else:
-                try:
-                    lines = int(inner.count('1.0', 'end-1c', 'displaylines'))
-                except Exception:
-                    lines = int(inner.index('end-1c').split('.')[0])
-            inner.configure(height=max(1, lines))
-            inner.configure(state='normal')
-            self._readonly(inner)
-            outer.update_idletasks()
-            h = max(holder.winfo_reqheight(), inner.winfo_height())
-            outer.configure(height=h)
-            outer.pack_propagate(False)
-        except Exception:
-            pass
+        self._readonly(inner)
+        # 等待真实宽度，避免用 1px 的初始宽度计算折行。
+        def fit(event=None):
+            if inner.winfo_width() <= 1:
+                return
+            pixels = int(inner.tk.call(inner, 'count', '-update', '-ypixels', '1.0', 'end'))
+            extra = max(0, holder.winfo_reqheight() - inner.winfo_reqheight())
+            height = pixels + 2 * inner.winfo_pixels(inner.cget('pady')) + extra
+            if outer.winfo_reqheight() != height:
+                outer.configure(height=height)
+
+        def mapped(event):
+            self._owner._fits[inner] = fit
+            fit()
+
+        def forget(event):
+            self._owner._fits.pop(inner, None)
+
+        inner.bind('<Map>', mapped)
+        inner.bind('<Unmap>', forget)
+        inner.bind('<Destroy>', forget, add='+')
+        inner.bind('<Configure>', fit)
 
     def _sub_view(self, text):
         """创建一个渲染到指定 Text 的子视图（用于引用块内部）。"""
         sub = DocView.__new__(DocView)
         sub.text = text
+        sub._owner = self._owner
         sub.app = self.app
+        sub.workspace = self.workspace
         sub.th = self.th
         sub._rules, sub._images, sub._anchors, sub._links, sub._tags = [], [], {}, [], {}
         sub.base_dir = self.base_dir
@@ -1034,6 +1285,12 @@ class DocView(ttk.Frame):
         sub.bg_ctx = self.th['quote_bg']
         sub._wv_hosts = []
         sub._no_webview = True
+        sub._tag_commands = []
+        sub._rule_cache = {}
+        sub._lazy = False
+        sub.outline = []
+        sub._on_wheel = self._on_wheel
+        sub._doomed = []
         return sub
 
     @staticmethod
@@ -1051,7 +1308,7 @@ class DocView(ttk.Frame):
             pass
         return None
 
-    def _quote(self, b, indent):
+    def _quote(self, b, indent, frame=None):
         """引用块：左侧连续竖条 + 连续底色块，内部用子视图渲染；> [!TYPE] 使用 callout 配色。"""
         th = self.th
         ctype = self._callout_type(b)
@@ -1063,7 +1320,7 @@ class DocView(ttk.Frame):
             fg = cc.get('fg') or None
         else:
             bg, bar = th['quote_bg'], th['quote_bar']
-        outer, holder, inner, content = self._new_embed(indent, bg, bar_color=bar)
+        outer, holder, inner, content = self._new_embed(indent, bg, bar_color=bar, frame=frame)
         if fg:
             inner.configure(fg=fg)
         sub = self._sub_view(inner)
@@ -1090,7 +1347,8 @@ class DocView(ttk.Frame):
             first = False
             sub._block(blk, 0, False)
         self._finish_embed(outer, holder, inner, content)
-        self._ins('\n', [self._tag(indent=0, hang=0, block=True, spacing=(4, 6))])
+        if frame is None:
+            self._ins('\n', [self._tag(indent=0, hang=0, block=True, spacing=(4, 6))])
 
     @staticmethod
     def _strip_callout_marker(inlines):
@@ -1151,20 +1409,18 @@ class DocView(ttk.Frame):
             for ch in children:
                 self._block(ch, indent + hang, quote)
 
-    def _code(self, lang, code, indent, quote=False):
+    def _code(self, lang, code, indent, quote=False, frame=None):
         """代码块：连续 code_bg 底色块；语言标签行下加分割线；语法高亮。"""
         bg = self.th['code_bg']
         outer, holder, inner, content = self._new_embed(
-            indent, bg, bar_color=(self.th['quote_bar'] if quote else None), pad=(12, 8))
-        cf = pick_font(self.app.settings['code_font'])
-        cs = max(8, self.app.settings['font_size'] + self.app.zoom_delta - 1)
-        inner.configure(font=(cf, cs), spacing1=0, spacing3=0)
+            indent, bg, bar_color=(self.th['quote_bar'] if quote else None), pad=(12, 8), frame=frame)
+        inner.configure(font=self._font(code=True, offset=-1), spacing1=0, spacing3=0)
         for k in ('kw', 'str', 'num', 'com'):
             inner.tag_configure(k, foreground=self.app.tok_color(k, lang),
-                                font=(cf, cs) + (('italic',) if k == 'com' else ()))
+                                font=self._font(code=True, italic=k == 'com', offset=-1))
         if lang:
             head = tk.Frame(content, bg=bg, bd=0, highlightthickness=0)
-            tk.Label(head, text=lang, bg=bg, fg=self.th['muted'], font=(cf, max(8, cs - 1)),
+            tk.Label(head, text=lang, bg=bg, fg=self.th['muted'], font=self._font(code=True, offset=-2),
                      bd=0, padx=0, pady=0).pack(side='left')
             tk.Frame(head, bg=self.th['border'], height=max(1, int(round(self.px))),
                      bd=0, highlightthickness=0).pack(side='left', fill='x', expand=True, padx=(int(8 * self.px), 0))
@@ -1173,10 +1429,17 @@ class DocView(ttk.Frame):
             tk.Frame(content, bg=bg, height=int(6 * self.px), bd=0, highlightthickness=0).pack(
                 side='top', fill='x', before=inner)
         body = code.rstrip('\n')
-        for s_, k in highlight(body, lang):
-            inner.insert('end', s_, k or ())
+        parts = []
+        for token, kind in highlight(body, lang):
+            parts.extend((token, kind or ()))
+            if len(parts) >= 1024:
+                inner.insert('end', *parts)
+                parts.clear()
+        if parts:
+            inner.insert('end', *parts)
         self._finish_embed(outer, holder, inner, content)
-        self._ins('\n', [self._tag(indent=0, hang=0, block=True, spacing=(4, 6))])
+        if frame is None:
+            self._ins('\n', [self._tag(indent=0, hang=0, block=True, spacing=(4, 6))])
 
     def _html_block(self, html, indent):
         """用嵌入的 WebView2 控件渲染 HTML 块（<details>/<summary>/表格等真实 HTML）。"""
@@ -1196,7 +1459,6 @@ class DocView(ttk.Frame):
         self._ins('\n', [self._tag(indent=0, hang=0, block=True, spacing=(4, 6))])
 
         frag = expand_html_block(html, self.base_dir, self.app)
-        doc = build_html_block_doc(frag, th, self.app.settings.get('font_size', 13) + self.app.zoom_delta)
         st = {'host': None}
         last = {'w': 0, 'h': 0}
 
@@ -1218,7 +1480,7 @@ class DocView(ttk.Frame):
                 last['w'] = last['h'] = 0
                 apply_bounds()
                 h.set_visible(True)
-                h.load_html(doc)
+                h.load_html(build_html_block_doc(frag, th, self._point_size()))
             except Exception:
                 pass
 
@@ -1236,6 +1498,10 @@ class DocView(ttk.Frame):
                         w = max(60, box.winfo_width())
                         last['w'], last['h'] = w, hp
                         h.set_bounds(0, 0, w, hp)
+                elif msg.startswith('pan:'):
+                    self._touch_pan(max(-500, min(500, int(msg[4:]))), False)
+                elif msg in ('zoom:+', 'zoom:-'):
+                    self.app.zoom(1 if msg == 'zoom:+' else -1, self.workspace)
                 elif msg.startswith('link:'):
                     self.app.on_link(msg[5:], self)
             except Exception:
@@ -1244,23 +1510,60 @@ class DocView(ttk.Frame):
         def on_box_cfg(e=None):
             apply_bounds()
 
-        try:
-            host = _wv2.WebView2Host(box.winfo_id(), self.app._wv_dir, on_ready=on_ready, on_message=on_msg)
-        except Exception:
-            host = None
-        if host is None:
-            self._code('html', html, indent, quote=False)
+        # 串行延迟创建：多个 HTML 块排队、逐帧创建，避免打开时同步创建全部 WebView2 控制器冻结 UI
+        self._wv_pending = getattr(self, '_wv_pending', [])
+        self._wv_pending.append((box, st, on_ready, on_msg, apply_bounds))
+        if not getattr(self, '_wv_pump', False):
+            self._wv_pump = True
+            self._later('webview', 30, self._wv_create_next)
+
+    def _wv_create_next(self):
+        q = getattr(self, '_wv_pending', None)
+        self._wv_pump = bool(q)
+        if not q:
             return
+        box, st, on_ready, on_msg, apply_bounds = q.pop(0)
+        try:
+            if not box.winfo_exists():
+                return self._wv_continue(q)
+            host = _wv2.WebView2Host(box.winfo_id(), self.app._wv_dir,
+                                     on_ready=on_ready, on_message=on_msg,
+                                     dispatch=lambda fn, args: self.app._native_events.append((fn, args)))
+        except Exception:
+            return self._wv_continue(q)
         st['host'] = host
         self._wv_hosts.append(host)
-        box.bind('<Configure>', on_box_cfg)
+        try:
+            box.bind('<Configure>', lambda e, fn=apply_bounds: fn())
+        except Exception:
+            pass
+        deadline = time.monotonic() + 12
+        def wait_for_host():
+            if host not in self._wv_hosts:
+                return
+            if not host.ready and not host.failed and time.monotonic() < deadline:
+                self._later('webview', 40, wait_for_host)
+                return
+            if not host.ready:
+                host.close()
+                self._wv_hosts.remove(host)
+                self.app._wv_ok = False
+                self.restore(self.top_fraction())
+                self.render(self.blocks, self.base_dir)
+                return
+            self._wv_continue(q)
+        self._later('webview', 40, wait_for_host)
 
-    def _table(self, b, indent, quote=False):
+    def _wv_continue(self, q):
+        self._wv_pump = bool(q)
+        if q:
+            self._later('webview', 30, self._wv_create_next)
+
+    def _table(self, b, indent, quote=False, frame=None):
         header, aligns, rows = b[1], b[2], b[3]
         ncol = max(len(header), *(len(r) for r in rows)) if rows else len(header)
         th, px = self.th, self.px
-        fsz = max(8, self.app.settings['font_size'] + self.app.zoom_delta - 1)
-        holder = tk.Frame(self.text, bg=th['bg'], bd=0, highlightthickness=0)
+        holder = frame or tk.Frame(self.text, bg=th['bg'], bd=0, highlightthickness=0)
         if quote:
             bar = tk.Frame(holder, bg=th['quote_bar'], width=max(2, int(3 * px)), bd=0, highlightthickness=0)
             bar.pack_propagate(False)
@@ -1273,7 +1576,6 @@ class DocView(ttk.Frame):
         f.pack(side='left', fill='x', expand=True, pady=(int(4 * px), int(6 * px)), padx=0)
         for c in range(ncol):
             f.columnconfigure(c, weight=1)
-        fam = pick_font(self.app.settings['body_font'])
         avail = max(240, (self.text.winfo_width() if self.text.winfo_width() > 1 else 900) - 2 * self.px_pad - indent * px)
         colw = max(80, int(avail / ncol) - 24)
 
@@ -1281,7 +1583,7 @@ class DocView(ttk.Frame):
             txt = plain(inl)
             anchor = {'center': 'center', 'right': 'e'}.get(aligns[c] if c < len(aligns) else None, 'w')
             al = {'w': 'left', 'e': 'right', 'center': 'center'}[anchor]
-            fnt = (fam, fsz) + (('bold',) if head else ())
+            fnt = self._font(bold=head, offset=-1)
             lb = tk.Label(f, text=txt, bg=th['table_head'] if head else th['bg'], fg=th['fg'],
                           font=fnt, anchor=anchor, justify=al, wraplength=colw,
                           padx=int(9 * px), pady=int(5 * px), bd=0, highlightthickness=0)
@@ -1295,46 +1597,13 @@ class DocView(ttk.Frame):
             for c in range(ncol):
                 cell(r, c, row[c] if c < len(row) else [], False)
         self._bind_wheel(f)
-        self._embed(holder)
-        self._ins('\n', [self._tag(indent=0, hang=0, block=True, spacing=(4, 6))])
+        if frame is None:
+            self._embed(holder)
+            self._ins('\n', [self._tag(indent=0, hang=0, block=True, spacing=(4, 6))])
 
     def _embed(self, holder):
-        """把 holder 嵌入 Text。不固定尺寸，让 Text 按 reqheight 布局；延时校准一次。"""
-        holder.update_idletasks()
+        """把 holder 嵌入 Text，使用其请求尺寸。"""
         self.text.window_create('end', window=holder, padx=0, pady=0, stretch=False)
-
-    def _fit_height(self, txt, _retry=0):
-        """让嵌套 Text 的 height 贴合实际显示行数（含 word-wrap 折行）。
-        渲染时先按逻辑行数设一次，布局稳定后再按实际重算一次。"""
-        try:
-            if not txt.winfo_exists():
-                return
-            if _retry == 0:
-                lines = int(txt.index('end-1c').split('.')[0])
-            else:
-                txt.update_idletasks()
-                w = txt.winfo_width()
-                if w <= 1:
-                    w = 600
-                lines = 0
-                pos = '1.0'
-                end = txt.index('end-1c')
-                while txt.compare(pos, '<', end):
-                    info = txt.dlineinfo(pos)
-                    if not info:
-                        break
-                    lines += 1
-                    # 下一显示行的起点：当前行底部的 y 对应的 index
-                    nxt = txt.index('@%d,%d' % (0, info[1] + info[3]))
-                    if txt.compare(nxt, '<=', pos):
-                        nxt = txt.index(pos + '+1l')
-                    pos = nxt
-                lines = max(1, lines)
-            txt.configure(height=max(1, lines))
-        except Exception:
-            pass
-        if _retry < 1:
-            txt.after(250, lambda: self._fit_height(txt, _retry + 1))
 
     @staticmethod
     def _noop(e=None):
@@ -1348,6 +1617,10 @@ class DocView(ttk.Frame):
                     '<Button-2>', '<Control-Button-1>'):
             t.bind(seq, self._noop)
         t.bind('<Key>', self._key_guard)
+        # 快捷键先于 Text 默认按键处理，Ctrl+O 不会插入换行。
+        ws = self.workspace
+        for seq, command in ws.shortcuts.items():
+            t.bind(seq, lambda e, cmd=command: ws.invoke(cmd))
         t.bind('<Control-c>', lambda e, w=t: self._copy_text(w))
         t.bind('<Control-C>', lambda e, w=t: self._copy_text(w))
         t.bind('<Button-3>', lambda e, w=t: self.app.show_viewer_menu(w, e, self))
@@ -1360,8 +1633,6 @@ class DocView(ttk.Frame):
             if ks.lower() in ('c', 'a'):
                 return None
             return 'break'
-        if st & 0x1 or st & 0x2:   # Shift / Alt
-            return None
         if ks in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next', 'Tab',
                   'Shift_L', 'Shift_R', 'Control_L', 'Control_R', 'Alt_L', 'Alt_R',
                   'Escape', 'Caps_Lock'):
@@ -1382,8 +1653,14 @@ class DocView(ttk.Frame):
         return 'break'
 
     def _bind_wheel(self, w):
-        w.bind('<Enter>', self._on_enter)
+        self.app.bind_pan(w, self._owner._touch_pan)
+        w.bind('<Button-1>', self._on_enter, add='+')
         w.bind('<MouseWheel>', self._on_wheel)
+        w.bind('<Control-MouseWheel>', self._wheel_zoom)
+
+    def _wheel_zoom(self, event):
+        self.app.zoom(1 if event.delta > 0 else -1, self.workspace)
+        return 'break'
 
     def _link_click_handler(self, url):
         need_ctrl = self.app.need_ctrl_click(url)
@@ -1453,14 +1730,33 @@ class DocView(ttk.Frame):
         except Exception:
             pass
 
+    def _touch_pan(self, distance, begin):
+        if not self.text.winfo_exists() or not self.text.winfo_ismapped():
+            return
+        self._pending_frac = self._pending_anchor = None
+        self._wheel_acc = 0
+        if distance:
+            self.text.yview_scroll(distance, 'pixels')
+
     def _on_wheel(self, e=None):
-        try:
-            d = getattr(e, 'delta', 0) if e else 0
-            if d:
-                self.text.yview_scroll(-3 * int(d / 120), 'units')
-            return 'break'
-        except Exception:
-            return 'break'
+        self._pending_frac = None
+        self._pending_anchor = None
+        if self._wheel_acc * e.delta > 0:
+            self._wheel_acc = 0
+        self._wheel_acc -= e.delta * self.px * 0.6
+        if 'wheel' not in self._jobs:
+            self._later('wheel', 8, self._scroll_frame)
+        return 'break'
+
+    def _scroll_frame(self):
+        pixels = round(self._wheel_acc)
+        if abs(pixels) > 10:
+            pixels = round(pixels * .45)
+        if pixels:
+            self.text.yview_scroll(pixels, 'pixels')
+            self._wheel_acc -= pixels
+            if abs(self._wheel_acc) >= .5:
+                self._later('wheel', 10, self._scroll_frame)
 
     # ----- 行内 -----
     def _inlines(self, inl, tags, indent=0, hang=0):
@@ -1471,13 +1767,11 @@ class DocView(ttk.Frame):
             elif k == 'br':
                 self._ins('\n', tags)
             elif k in ('strong', 'em', 'del'):
-                bold = 'bold' in (self.text.tag_cget(tags[-1], 'font') or '') or k == 'strong'
-                ital = k == 'em'
-                strike = k == 'del' or 'overstrike' in str(self.text.tag_cget(tags[-1], 'overstrike'))
-                code = False
                 last = tags[-1]
-                fo = self.text.tag_cget(last, 'font')
-                code = 'Consolas' in fo or 'Courier' in fo or 'Cascadia' in fo
+                bold, code = self._style_of(last)
+                bold = bold or k == 'strong'
+                ital = k == 'em'
+                strike = k == 'del' or str(self.text.tag_cget(last, 'overstrike')) == '1'
                 tg = self._tag(bold=bold, italic=ital, strike=strike, code=code, indent=indent, hang=hang,
                                fg=self.text.tag_cget(last, 'foreground') or None,
                                bg=self.text.tag_cget(last, 'background') or None)
@@ -1487,21 +1781,17 @@ class DocView(ttk.Frame):
             elif k == 'link':
                 last = tags[-1]
                 base = self._tag(indent=indent, hang=hang, fg=self.th['link'],
-                                 bold='bold' in (self.text.tag_cget(last, 'font') or ''),
+                                 bold=self._style_of(last)[0],
                                  bg=self.text.tag_cget(last, 'background') or None)
                 tg = 'lk%d' % len(self._links)
                 self._links.append(tg)
-                opts = {'underline': True}
-                for o in ('font', 'lmargin1', 'lmargin2', 'background'):
-                    v = self.text.tag_cget(base, o)
-                    if v:
-                        opts[o] = v
-                self.text.tag_configure(tg, **opts)
+                # 共享排版标签，链接自身只承担下划线和事件。
+                self.text.tag_configure(tg, underline=True)
                 url = it[2]
-                self.text.tag_bind(tg, '<Button-1>', self._link_click_handler(url))
-                self.text.tag_bind(tg, '<Enter>', self._link_enter_handler(url))
-                self.text.tag_bind(tg, '<Leave>', self._link_leave)
-                self._inlines(it[1], [tg], indent, hang)
+                self._tag_commands.append(self.text.tag_bind(tg, '<Button-1>', self._link_click_handler(url)))
+                self._tag_commands.append(self.text.tag_bind(tg, '<Enter>', self._link_enter_handler(url)))
+                self._tag_commands.append(self.text.tag_bind(tg, '<Leave>', self._link_leave))
+                self._inlines(it[1], [tg, base], indent, hang)
                 self.text.tag_raise(tg)
             elif k == 'image':
                 self._image(it[1], it[2], indent, hang)
@@ -1537,9 +1827,9 @@ class DocView(ttk.Frame):
             if path and os.path.isfile(path):
                 itag = 'imglk%d' % len(self._images)
                 self.text.tag_add(itag, idx)
-                self.text.tag_bind(itag, '<Button-1>', lambda e, pp=path: self.app.open_path(pp))
-                self.text.tag_bind(itag, '<Enter>', self._link_enter)
-                self.text.tag_bind(itag, '<Leave>', self._link_leave)
+                self._tag_commands.append(self.text.tag_bind(itag, '<Button-1>', lambda e, pp=path: self.app.open_path(pp)))
+                self._tag_commands.append(self.text.tag_bind(itag, '<Enter>', self._link_enter))
+                self._tag_commands.append(self.text.tag_bind(itag, '<Leave>', self._link_leave))
             self._ins('\n', [tg])
             if alt:
                 self._ins(alt + '\n', [self._tag('muted', indent=indent, hang=hang)])
@@ -1597,6 +1887,11 @@ class DocView(ttk.Frame):
 
     # ----- 对外 -----
     def jump_anchor(self, name):
+        if getattr(self, '_load', None) or getattr(self, '_render_iter', None) is not None:
+            self._pending_anchor = name
+            return True
+        self._pending_frac = None
+        self._wheel_acc = 0
         tg = self._anchors.get(unquote(name).lower().strip())
         if tg:
             try:
@@ -1607,21 +1902,25 @@ class DocView(ttk.Frame):
         return False
 
     def top_fraction(self):
-        return self.text.yview()[0]
+        return self._pending_frac if self._pending_frac is not None else self.text.yview()[0]
 
     def restore(self, frac):
         try:
             self._pending_frac = float(frac)
         except Exception:
             self._pending_frac = None
-        self.text.after_idle(self._apply_pending)
+        self._later('position', 0, self._apply_pending)
 
     def _apply_pending(self):
+        if self._rendering or not self._has_content:
+            return
         f = getattr(self, '_pending_frac', None)
         if f is None:
             return
         self._pending_frac = None
         try:
+            if f:
+                self.text.tk.call(self.text, 'count', '-update', '-ypixels', '1.0', 'end')
             self.text.yview_moveto(f)
         except Exception:
             pass
@@ -1659,6 +1958,9 @@ class Workspace(tk.Frame):
         self.tab_line.pack(fill='x')
         self.body = tk.Frame(self, bg=th['bg'])
         self.body.pack(fill='both', expand=True)
+        self.zoom_delta = 0
+        self.zoom_target = 0
+        self.zoom_job = None
         self.outline_visible = bool(app.settings.get('outline_visible', True))
         fam = pick_font(app.settings['body_font'])
         self.outline_panel = tk.Frame(self.body, bg=th['listbg'], width=220, bd=0, highlightthickness=0)
@@ -1671,18 +1973,32 @@ class Workspace(tk.Frame):
         self.outline_close = tk.Label(self.outline_head, text='✕', bg=th['listbg'], fg=th['muted'],
                                       cursor='hand2', font=(fam, 8))
         self.outline_close.pack(side='right', padx=6)
-        self.outline_close.bind('<Button-1>', lambda e: self.app.set_outline_visible(False))
+        self.outline_close.bind('<Button-1>', lambda e: self.app.set_outline_visible(False, self))
         self.outline_head_line = tk.Frame(self.outline_panel, bg=th['border'], height=1)
         self.outline_head_line.pack(fill='x')
         self.outline_lb = tk.Listbox(self.outline_panel, bd=0, highlightthickness=0, activestyle='none',
                                      exportselection=False, bg=th['listbg'], fg=th['fg'],
                                      selectbackground=th['sel'], selectforeground=th['fg'],
                                      font=(fam, 9), cursor='hand2')
-        self.outline_lb.pack(fill='both', expand=True, padx=2, pady=2)
+        self.outline_scroll = ttk.Scrollbar(self.outline_panel, orient='vertical',
+                                            command=self.outline_lb.yview)
+        self.outline_scroll.pack(side='right', fill='y')
+        self.outline_lb.configure(yscrollcommand=self.outline_scroll.set)
+        self.outline_lb.pack(side='left', fill='both', expand=True, padx=2, pady=2)
+        self._outline_delta = 0
+        self._pan_pixels = 0
+        self.app.bind_pan(self.outline_lb, self._pan_outline)
         self.outline_lb.bind('<ButtonRelease-1>', self._outline_on_click)
         self.outline_lb.bind('<MouseWheel>', self._outline_wheel)
         self._outline_items = []
-        self.outline_sep = tk.Frame(self.body, bg=th['border'], width=1)
+        self.outline_sep = tk.Frame(self.body, bg=th['border'], width=6, cursor='sb_h_double_arrow')
+        self.outline_sep.bind('<ButtonPress-1>', self._start_outline_drag)
+        self.outline_sep.bind('<B1-Motion>', self._drag_outline)
+        self.outline_sep.bind('<Double-Button-1>', self._reset_outline_width)
+        self.body.bind('<Configure>', self._fit_outline)
+        self._outline_width = app.settings.get('outline_width', 220)
+        if not isinstance(self._outline_width, int):
+            self._outline_width = 220
         self.page_area = tk.Frame(self.body, bg=th['bg'])
         self.page_area.pack(side='left', fill='both', expand=True)
         self._apply_outline_vis()
@@ -1720,6 +2036,8 @@ class Workspace(tk.Frame):
         except Exception:
             pass
         self.active = entry
+        if entry.get('view') and self.app.ws is self:
+            entry['view'].text.focus_set()
         self._style_items()
         self.app.on_workspace_changed(self)
 
@@ -1743,11 +2061,32 @@ class Workspace(tk.Frame):
             self.select(self.tabs[min(idx, len(self.tabs) - 1)])
         else:
             self.update_status(None)
+            self.refresh_outline()
 
     # ----- 标题索引（大纲）-----
     def set_outline_visible(self, visible):
         self.outline_visible = bool(visible)
         self._apply_outline_vis()
+
+    def _fit_outline(self, event=None):
+        limit = max(120, self.body.winfo_width() - 286)
+        width = min(limit, max(120, self._outline_width))
+        if width != self.outline_panel.winfo_reqwidth():
+            self.outline_panel.configure(width=width)
+
+    def _start_outline_drag(self, event):
+        self._drag_offset = event.x_root - self.outline_panel.winfo_width()
+
+    def _drag_outline(self, event):
+        width = event.x_root - self._drag_offset
+        self._outline_width = max(120, min(width, self.body.winfo_width() - 286))
+        self.app.settings['outline_width'] = self._outline_width
+        self._fit_outline()
+
+    def _reset_outline_width(self, event):
+        self._outline_width = self.app.settings['outline_width'] = 220
+        self._drag_offset = event.x_root - 220
+        self._fit_outline()
 
     def _apply_outline_vis(self):
         try:
@@ -1766,10 +2105,14 @@ class Workspace(tk.Frame):
             if view is None and self.active is not None:
                 view = self.active.get('view')
             items = list(getattr(view, 'outline', []) or []) if view is not None else []
+            if items == self._outline_items and view is getattr(self, '_outline_view', None):
+                return
+            self._outline_view = view
             self._outline_items = items
             self.outline_lb.delete(0, 'end')
-            for lvl, text, slug_ in items:
-                self.outline_lb.insert('end', '  ' * max(0, min(6, int(lvl)) - 1) + text)
+            if items:
+                self.outline_lb.insert('end', *('  ' * max(0, min(6, lvl - 1)) + text
+                                                for lvl, text, _ in items))
         except Exception:
             pass
 
@@ -1788,14 +2131,28 @@ class Workspace(tk.Frame):
         except Exception:
             pass
 
-    def _outline_wheel(self, e=None):
-        try:
-            d = getattr(e, 'delta', 0) if e else 0
-            if d:
-                self.outline_lb.yview_scroll(-3 * int(d / 120), 'units')
-            return 'break'
-        except Exception:
-            return 'break'
+    def _pan_outline(self, distance, begin):
+        lb = self.outline_lb
+        if not lb.winfo_exists() or not lb.winfo_ismapped() or not lb.size():
+            return
+        if begin:
+            self._pan_pixels = 0
+        box = lb.bbox(lb.nearest(0))
+        if box:
+            self._pan_pixels += distance
+            height = max(1, box[3] + 1)
+            lines = int(self._pan_pixels / height)
+            if lines:
+                self._pan_pixels -= lines * height
+                lb.yview_scroll(lines, 'units')
+
+    def _outline_wheel(self, event):
+        self._outline_delta += event.delta
+        lines = int(self._outline_delta / 40)
+        if lines:
+            self._outline_delta -= lines * 40
+            self.outline_lb.yview_scroll(-lines, 'units')
+        return 'break'
 
     def cycle(self, d):
         if len(self.tabs) > 1 and self.active in self.tabs:
@@ -1913,6 +2270,7 @@ class Workspace(tk.Frame):
 
     # ----- 拖拽 / 分离 -----
     def _tab_press(self, e, entry):
+        self.app.activate(self)
         self.select(entry)
         self._drag = {'entry': entry, 'sx': e.x_root, 'sy': e.y_root, 'moved': False, 'detach': False}
         return 'break'
@@ -1934,7 +2292,7 @@ class Workspace(tk.Frame):
             target = self.app.find_drop_workspace(e.x_root, e.y_root, exclude=self)
         d['target'] = target
         try:
-            self.app.configure(cursor=('hand2' if (d['detach'] and target) else ('fleur' if d['detach'] else 'hand2')))
+            self.winfo_toplevel().configure(cursor=('hand2' if (d['detach'] and target) else ('fleur' if d['detach'] else 'hand2')))
         except Exception:
             pass
         if target is not None:
@@ -1970,7 +2328,7 @@ class Workspace(tk.Frame):
         d = self._drag
         self._drag = None
         try:
-            self.app.configure(cursor='')
+            self.winfo_toplevel().configure(cursor='')
         except Exception:
             pass
         if not d:
@@ -1980,7 +2338,7 @@ class Workspace(tk.Frame):
         except Exception:
             pass
         if d['moved'] and d['detach']:
-            target = d.get('target')
+            target = self.app.find_drop_workspace(e.x_root, e.y_root, exclude=self)
             if target is not None:
                 self.app.move_entry_to(self, d['entry'], target)
             else:
@@ -1999,9 +2357,16 @@ class Workspace(tk.Frame):
         m.add_separator()
         m.add_command(label=T('分离到新窗口'), command=lambda: self.app.detach_entry(self, entry),
                       state=('normal' if has_doc else 'disabled'))
-        if self is not self.app.ws:
-            m.add_command(label=T('移回主窗口'), command=lambda: self.app.move_entry_to(self, entry, self.app.ws),
-                          state=('normal' if has_doc else 'disabled'))
+        targets = [ws for ws in self.app._workspaces if ws is not self]
+        if targets:
+            move = tk.Menu(m, tearoff=0)
+            merge = tk.Menu(m, tearoff=0)
+            for i, ws in enumerate(targets, 1):
+                title = '%d. %s' % (i, ws.winfo_toplevel().title())
+                move.add_command(label=title, command=lambda dst=ws: self.app.move_entry_to(self, entry, dst))
+                merge.add_command(label=title, command=lambda dst=ws: self.app.merge_windows(self, dst))
+            m.add_cascade(label=T('移动标签到窗口'), menu=move, state='normal' if has_doc else 'disabled')
+            m.add_cascade(label=T('合并窗口到'), menu=merge)
         try:
             m.tk_popup(e.x_root, e.y_root)
         finally:
@@ -2012,6 +2377,171 @@ class Workspace(tk.Frame):
         return 'break'
 
 
+class WindowToolbar:
+    def __init__(self, ws):
+        self.ws = ws
+        self.top = ws.winfo_toplevel()
+        self.app = ws.app
+        self.toolbar_hidden = False
+        self._build_toolbar()
+
+    def destroy(self):
+        for tip in self._tooltips:
+            tip.destroy()
+        self.show_tb_btn.destroy()
+        self.toolbar.destroy()
+
+    def rebuild(self):
+        self.destroy()
+        self._build_toolbar()
+        if self.toolbar_hidden:
+            self.hide_toolbar()
+
+    # ---------- 工具栏 ----------
+    def _rebuild_icons(self):
+        if HAS_PIL:
+            try:
+                self._icons = {n: load_icon(g, self.app.colors['icon']) for n, g in
+                               (('open', ICON_OPEN), ('edit', ICON_EDIT), ('settings', ICON_SETTINGS),
+                                ('info', ICON_INFO), ('zoom_in', ICON_ZOOM_IN), ('zoom_out', ICON_ZOOM_OUT),
+                                ('hide', ICON_HIDE), ('show', ICON_SHOW),
+                                ('refresh', ICON_REFRESH), ('history', ICON_HISTORY),
+                                ('outline', ICON_OUTLINE), ('print', ICON_PRINT))}
+            except Exception:
+                self._icons = {}
+        else:
+            self._icons = {}
+
+    def _build_toolbar(self):
+        self.toolbar = tk.Frame(self.top, bg=self.app.colors['winbg'], height=40)
+        self.toolbar.grid(row=0, column=0, sticky='ew')
+        self.toolbar.grid_propagate(False)
+        self._tooltips = []
+        self._icons = {}
+        self._rebuild_icons()
+        self._first_left = True
+        self.open_btn = self._icon_button(self.app.open_file, T('打开文件 (Ctrl+O)'), 'open', T('打开'), 'left')
+        self.edit_btn = self._icon_button(self.app.open_in_editor, T('在编辑器中打开'), 'edit', T('编辑'), 'left')
+        self.refresh_btn = self._icon_button(lambda: self.app.reload(force=True), T('刷新 (F5)'), 'refresh', T('刷新'), 'left')
+        self.history_btn = self._icon_button(self.app.show_history_menu, T('打开历史记录'), 'history', T('历史'), 'left')
+        self.outline_btn = self._icon_button(self.app.toggle_outline, T('显示/隐藏标题索引'), 'outline', T('索引'), 'left')
+        self.print_btn = self._icon_button(lambda: self.app.print_document(), T('打印 (Ctrl+P)'), 'print', T('打印'), 'left')
+        self._tool_button(T('设置'), self.app.show_settings, T('设置'), 'settings')
+        self._tool_button(T('关于'), self.app.show_about, T('关于'), 'info')
+        # 右侧：隐藏 + 缩放（紧挨在一起）
+        self._icon_button(self.hide_toolbar, T('隐藏工具栏'), 'hide', T('隐藏'), 'right')
+        self._icon_button(lambda: self.app.zoom(-1), T('缩小字号 (Ctrl+-)'), 'zoom_out', T('缩小'), 'right')
+        self._icon_button(lambda: self.app.zoom(1), T('放大字号 (Ctrl++)'), 'zoom_in', T('放大'), 'right')
+        self.show_tb_btn = self._make_icon_widget(self.top, self.show_toolbar, 'show', T('显示'),
+                                                  active_style=True)
+        self._tooltips.append(self._tooltip(self.show_tb_btn, T('显示工具栏')))
+
+    def _make_icon_widget(self, parent, cmd, icon_name, fallback, size=32, active_style=False):
+        th = self.app.colors
+        bg = th['btnbg'] if active_style else th['winbg']
+        f = tk.Frame(parent, width=size, height=size, bg=bg, cursor='hand2', bd=0, highlightthickness=0)
+        f.pack_propagate(False)
+        img = self._icons.get(icon_name) if self._icons else None
+        lbl = tk.Label(f, image=(img or ''), text=('' if img else fallback), bg=bg, fg=th['fg'],
+                       bd=0, compound='center', font=(pick_font(self.app.settings['body_font']), 8))
+        lbl.place(relx=0.5, rely=0.5, anchor='center')
+
+        def base_bg():
+            c = self.app.colors
+            return c['btnbg'] if active_style else c['winbg']
+
+        def on_enter(e=None):
+            c = self.app.colors
+            f.configure(bg=c['hover'])
+            lbl.configure(bg=c['hover'])
+        def on_leave(e=None):
+            b = base_bg()
+            f.configure(bg=b)
+            lbl.configure(bg=b)
+        def on_click(e=None):
+            self.app.activate(self.ws)
+            cmd()
+            return 'break'
+        for w in (f, lbl):
+            w.bind('<Enter>', on_enter)
+            w.bind('<Leave>', on_leave)
+            w.bind('<Button-1>', on_click)
+        f._lbl = lbl
+        f._icon_name = icon_name
+        f._fallback = fallback
+        f._active_style = active_style
+        f._base_bg = bg
+        return f
+
+    def _icon_button(self, cmd, tip, icon_name, fallback, side='left'):
+        f = self._make_icon_widget(self.toolbar, cmd, icon_name, fallback, size=32, active_style=False)
+        if side == 'left':
+            if self._first_left:
+                f.pack(side='left', padx=(8, 0), pady=4)
+                self._first_left = False
+            else:
+                f.pack(side='left', padx=0, pady=4)
+        else:
+            f.pack(side='right', padx=0, pady=4)
+        self._tooltips.append(self._tooltip(f, tip))
+        return f
+
+    def _tool_button(self, text, cmd, tip, icon_name=None, side='left'):
+        return self._icon_button(cmd, tip, icon_name or text, text, side)
+
+    def _tooltip(self, widget, text):
+        th = self.app.colors
+        tip = tk.Toplevel(self.top, bg=th['border'])
+        tip.withdraw()
+        tip.overrideredirect(True)
+        tip.attributes('-topmost', True)
+        lbl = tk.Label(tip, text=text, bg=th['tip_bg'], fg=th['tip_fg'],
+                       font=(pick_font(self.app.settings['body_font']), 9), padx=8, pady=4)
+        lbl.pack()
+
+        def show(e):
+            try:
+                if not widget.winfo_exists():
+                    return
+                tip.deiconify()
+                tip.geometry('+%d+%d' % (widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height() + 4))
+            except Exception:
+                pass
+        widget.bind('<Enter>', show, add='+')
+        widget.bind('<Leave>', lambda e: tip.withdraw(), add='+')
+        tip._lbl = lbl
+        return tip
+
+    def hide_toolbar(self):
+        try:
+            self.toolbar.grid_remove()
+        except Exception:
+            pass
+        self.toolbar_hidden = True
+        try:
+            self.show_tb_btn.place(relx=1.0, x=-4, y=4, anchor='ne')
+            self.show_tb_btn.lift()
+        except Exception:
+            pass
+
+    def show_toolbar(self):
+        try:
+            self.show_tb_btn.place_forget()
+        except Exception:
+            pass
+        try:
+            self.toolbar.grid()
+            self.toolbar.lift()
+        except Exception:
+            pass
+        self.toolbar_hidden = False
+
+    def toggle_toolbar(self):
+        if getattr(self, 'toolbar_hidden', False):
+            self.show_toolbar()
+        else:
+            self.hide_toolbar()
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -2019,16 +2549,25 @@ class App(tk.Tk):
         i18n.set_lang(self.settings.get('lang', 'zh'))
         load_highlight_cfg()
         self.callouts = load_callouts()
-        self.zoom_delta = 0
         self._workspaces = []
         self._hl_ws = None
-        self.toolbar_hidden = False
         self._closing = False
+        # Tk 和 WebView2 的对象只能在 UI 线程释放。Python 的循环回收
+        # 可能由任意分配对象的线程触发，尤其是后台解析大量行内标记时。
+        self._manage_gc = gc.isenabled()
+        if self._manage_gc:
+            gc.disable()
+            self._gc_round = 0
+            self._gc_job = self.after(750, self._collect_ui_cycles)
+        self._reader = ThreadPoolExecutor(max_workers=2, thread_name_prefix='md-reader')
         try:
             self._wv_ok = bool(_wv2 is not None and _wv2.available())
         except Exception:
             self._wv_ok = False
         self._wv_dir = os.path.join(APP_DIR, 'WebView2')
+        self._pan_events = {}
+        self._native_events = []
+        self._native_job = self.after(12, self._dispatch_native)
 
         self.title(APP_NAME)
         self.minsize(560, 400)
@@ -2047,27 +2586,128 @@ class App(tk.Tk):
 
         self._setup_style()
         self.apply_theme()
-        self._build_toolbar()
         self._build_body()
-        self._restyle()
-        self.after(80, self._startup)
+        self._startup_job = self.after(80, self._startup)
 
     # ---------- 启动 ----------
+    def _collect_ui_cycles(self):
+        self._gc_round += 1
+        if self._gc_round % 60 == 0:
+            gc.collect(2)
+        elif self._gc_round % 8 == 0:
+            gc.collect(1)
+        elif gc.get_count()[0] >= gc.get_threshold()[0]:
+            gc.collect(0)
+        self._gc_job = self.after(750, self._collect_ui_cycles)
+
+    def destroy(self):
+        self.after_cancel(self._startup_job)
+        self.after_cancel(self._native_job)
+        for ws in self._workspaces:
+            if ws.zoom_job:
+                self.after_cancel(ws.zoom_job)
+        if getattr(self, '_inbox', None):
+            self.after_cancel(self._inbox_job)
+            self._inbox.close()
+        if self._manage_gc:
+            self.after_cancel(self._gc_job)
+        self._reader.shutdown(wait=True, cancel_futures=True)
+        try:
+            super().destroy()
+        finally:
+            if self._manage_gc:
+                gc.collect()
+                gc.enable()
+
+    def activate(self, ws):
+        if ws in self._workspaces:
+            self.ws = ws
+
+    def bind_pan(self, widget, callback):
+        if sys.platform != 'win32':
+            return
+        from windows_drop import accept_pan, remove_pan
+
+        def enqueue(distance, begin):
+            # 多个原生移动消息合并为一帧，不在系统回调中调用 Tcl。
+            total, reset = self._pan_events.get(callback, (0, False))
+            self._pan_events[callback] = (distance if begin else total + distance, reset or begin)
+
+        hwnd = widget.winfo_id()
+        accept_pan(hwnd, enqueue)
+        widget.bind('<Destroy>', lambda e: remove_pan(hwnd), add='+')
+
+    def _dispatch_native(self):
+        # 在 Tk 事件循环处理原生消息，避免在系统回调里打开文件或销毁窗口。
+        self._native_job = self.after(12, self._dispatch_native)
+        if self._pan_events:
+            pans, self._pan_events = self._pan_events, {}
+            for callback, (distance, begin) in pans.items():
+                callback(distance, begin)
+        events, self._native_events = self._native_events, []
+        for callback, args in events:
+            callback(*args)
+
+    def _open_dropped(self, ws, paths):
+        if ws not in self._workspaces:
+            return
+        for path in paths:
+            if path.lower().endswith(MD_EXTENSIONS) and os.path.isfile(path):
+                self.activate(ws)
+                self.open_file(path)
+
+    def _setup_window(self, ws):
+        top = ws.winfo_toplevel()
+        top.rowconfigure(1, weight=1)
+        top.columnconfigure(0, weight=1)
+        ws.grid(row=1, column=0, sticky='nsew')
+        ws.tools = WindowToolbar(ws)
+        if sys.platform == 'win32':
+            from windows_drop import accept_files
+            def dropped(paths):
+                self._native_events.append((self._open_dropped, (ws, paths)))
+            def mapped(event):
+                if event.widget is top:
+                    accept_files(top.winfo_id(), dropped)
+            top.bind('<Map>', mapped, add='+')
+        top.protocol('WM_DELETE_WINDOW', lambda: self._destroy_workspace(ws))
+        top.bind('<FocusIn>', lambda e: self.activate(ws))
+        top.bind('<Activate>', lambda e: self.activate(ws))
+
+        def invoke(command):
+            self.activate(ws)
+            command()
+            return 'break'
+
+        ws.invoke = invoke
+        ws.shortcuts = {
+            '<Control-o>': self.open_file, '<Control-O>': self.open_file,
+            '<Control-p>': self.print_document, '<Control-P>': self.print_document,
+            '<Control-w>': self.close_tab, '<Control-Tab>': lambda: self.cycle_tab(1),
+            '<Control-Shift-Tab>': lambda: self.cycle_tab(-1),
+            '<Control-equal>': lambda: self.zoom(1), '<Control-plus>': lambda: self.zoom(1),
+            '<Control-minus>': lambda: self.zoom(-1), '<Control-0>': lambda: self.zoom(0),
+            '<F5>': self.reload, '<F1>': self.show_about,
+        }
+        for seq, command in ws.shortcuts.items():
+            top.bind(seq, lambda e, cmd=command: invoke(cmd))
+        self.activate(ws)
+
+    def receive_files(self, inbox):
+        self._inbox = inbox
+        self._inbox_job = self.after(180, self.receive_files, inbox)
+        for paths in inbox.collect():
+            target = self.ws
+            for path in paths:
+                if os.path.isfile(path):
+                    self.activate(target)
+                    self.open_file(path)
+            top = self.ws.winfo_toplevel()
+            top.deiconify()
+            top.lift()
+            top.focus_force()
+
     def _startup(self):
-        self.protocol('WM_DELETE_WINDOW', self.on_close)
-        self.bind('<Control-o>', lambda e: self.open_file())
-        self.bind('<Control-O>', lambda e: self.open_file())
-        self.bind('<Control-p>', lambda e: self.print_document())
-        self.bind('<Control-P>', lambda e: self.print_document())
-        self.bind('<Control-w>', lambda e: self.close_tab())
-        self.bind('<Control-Tab>', lambda e: self.cycle_tab(1))
-        self.bind('<Control-Shift-Tab>', lambda e: self.cycle_tab(-1))
-        self.bind('<Control-equal>', lambda e: self.zoom(1))
-        self.bind('<Control-plus>', lambda e: self.zoom(1))
-        self.bind('<Control-minus>', lambda e: self.zoom(-1))
-        self.bind('<Control-0>', lambda e: self.zoom(0))
-        self.bind('<F5>', lambda e: self.reload())
-        self.bind('<F1>', lambda e: self.show_about())
         self.report_callback_exception = self._on_error
         for a in sys.argv[1:]:
             if os.path.isfile(a):
@@ -2140,8 +2780,6 @@ class App(tk.Tk):
                 messagebox.showerror(APP_NAME, T('无法打开文件：\n%s\n%s') % (path, ex), parent=self)
 
     def _restyle(self):
-        if not hasattr(self, 'toolbar'):
-            return
         th, s, style = self.colors, self.settings, ttk.Style(self)
         self.configure(bg=th['winbg'])
         style.configure('.', font=(s['body_font'], 10), background=th['winbg'], foreground=th['fg'],
@@ -2216,208 +2854,26 @@ class App(tk.Tk):
         style.configure('Flat.TSeparator', background=th['border'])
         style.configure('TSeparator', background=th['border'])
 
-        try:
-            self.toolbar.configure(bg=th['winbg'])
-        except Exception:
-            pass
-        for tip in getattr(self, '_tooltips', []):
-            try:
-                tip._lbl.configure(bg=th['tip_bg'], fg=th['tip_fg'])
-                tip.configure(bg=th['border'])
-            except Exception:
-                pass
-        try:
-            self._rebuild_icons()
-            for f, lbl, nm, fb in getattr(self, '_tool_frames', []):
-                img = self._icons.get(nm)
-                lbl.configure(image=(img or ''), text=('' if img else fb), fg=th['fg'])
-                f.configure(bg=th['winbg'])
-                lbl.configure(bg=th['winbg'])
-            if hasattr(self, 'show_tb_btn') and self.show_tb_btn.winfo_exists():
-                img = self._icons.get('show')
-                self.show_tb_btn._lbl.configure(image=(img or ''), text=('' if img else T('显示')), fg=th['fg'])
-                self.show_tb_btn.configure(bg=th['btnbg'])
-                self.show_tb_btn._lbl.configure(bg=th['btnbg'])
-                self.show_tb_btn._base_bg = th['btnbg']
-        except Exception:
-            pass
-        try:
+        if hasattr(self, '_empty') and self._empty.winfo_exists():
             self._empty.configure(bg=th['bg'])
             self._empty_lbl.configure(bg=th['bg'], fg=th['muted'])
-        except Exception:
-            pass
-        for ws in list(getattr(self, '_workspaces', [])):
-            try:
-                ws.refresh_theme()
-                for v in ws.doc_views():
-                    v.th = th
-                    v.render(v.blocks, v.base_dir)
-            except Exception:
-                pass
+        for ws in self._workspaces:
+            ws.tools.rebuild()
+            ws.refresh_theme()
+            for v in ws.doc_views():
+                v.th = th
+                v.restore(v.top_fraction())
+                v.render(v.blocks, v.base_dir)
         try:
             dark_titlebar(self, self.is_dark)
         except Exception:
             pass
 
-    # ---------- 工具栏 ----------
-    def _rebuild_icons(self):
-        if HAS_PIL:
-            try:
-                self._icons = {n: load_icon(g, self.colors['icon']) for n, g in
-                               (('open', ICON_OPEN), ('edit', ICON_EDIT), ('settings', ICON_SETTINGS),
-                                ('info', ICON_INFO), ('zoom_in', ICON_ZOOM_IN), ('zoom_out', ICON_ZOOM_OUT),
-                                ('hide', ICON_HIDE), ('show', ICON_SHOW),
-                                ('refresh', ICON_REFRESH), ('history', ICON_HISTORY),
-                                ('outline', ICON_OUTLINE), ('print', ICON_PRINT))}
-            except Exception:
-                self._icons = {}
-        else:
-            self._icons = {}
-
-    def _build_toolbar(self):
-        self.toolbar = tk.Frame(self, bg=self.colors['winbg'], height=40)
-        self.toolbar.grid(row=0, column=0, sticky='ew')
-        self.toolbar.grid_propagate(False)
-        self._tool_btns = []
-        self._tool_frames = []      # [(frame, lbl, icon_name, fallback_text)]
-        self._tooltips = []
-        self._icon_btns = []
-        self._icons = {}
-        self._rebuild_icons()
-        self._first_left = True
-        self.open_btn = self._icon_button(self.open_file, T('打开文件 (Ctrl+O)'), 'open', T('打开'), 'left')
-        self.edit_btn = self._icon_button(self.open_in_editor, T('在编辑器中打开'), 'edit', T('编辑'), 'left')
-        self.refresh_btn = self._icon_button(lambda: self.reload(force=True), T('刷新 (F5)'), 'refresh', T('刷新'), 'left')
-        self.history_btn = self._icon_button(self.show_history_menu, T('打开历史记录'), 'history', T('历史'), 'left')
-        self.outline_btn = self._icon_button(self.toggle_outline, T('显示/隐藏标题索引'), 'outline', T('索引'), 'left')
-        self.print_btn = self._icon_button(lambda: self.print_document(), T('打印 (Ctrl+P)'), 'print', T('打印'), 'left')
-        self._tool_button(T('设置'), self.show_settings, T('设置'), 'settings')
-        self._tool_button(T('关于'), self.show_about, T('关于'), 'info')
-        # 右侧：隐藏 + 缩放（紧挨在一起）
-        self._icon_button(self.hide_toolbar, T('隐藏工具栏'), 'hide', T('隐藏'), 'right')
-        self._icon_button(lambda: self.zoom(-1), T('缩小字号 (Ctrl+-)'), 'zoom_out', T('缩小'), 'right')
-        self._icon_button(lambda: self.zoom(1), T('放大字号 (Ctrl++)'), 'zoom_in', T('放大'), 'right')
-        self.show_tb_btn = self._make_icon_widget(self, self.show_toolbar, 'show', T('显示'),
-                                                  active_style=True)
-        self._tooltips.append(self._tooltip(self.show_tb_btn, T('显示工具栏')))
-
-    def _make_icon_widget(self, parent, cmd, icon_name, fallback, size=32, active_style=False):
-        th = self.colors
-        bg = th['btnbg'] if active_style else th['winbg']
-        f = tk.Frame(parent, width=size, height=size, bg=bg, cursor='hand2', bd=0, highlightthickness=0)
-        f.pack_propagate(False)
-        img = self._icons.get(icon_name) if self._icons else None
-        lbl = tk.Label(f, image=(img or ''), text=('' if img else fallback), bg=bg, fg=th['fg'],
-                       bd=0, compound='center', font=(pick_font(self.settings['body_font']), 8))
-        lbl.place(relx=0.5, rely=0.5, anchor='center')
-
-        def base_bg():
-            c = self.colors
-            return c['btnbg'] if active_style else c['winbg']
-
-        def on_enter(e=None):
-            c = self.colors
-            f.configure(bg=c['hover'])
-            lbl.configure(bg=c['hover'])
-        def on_leave(e=None):
-            b = base_bg()
-            f.configure(bg=b)
-            lbl.configure(bg=b)
-        def on_click(e=None):
-            try:
-                cmd()
-            except Exception:
-                pass
-            return 'break'
-        for w in (f, lbl):
-            w.bind('<Enter>', on_enter)
-            w.bind('<Leave>', on_leave)
-            w.bind('<Button-1>', on_click)
-        f._lbl = lbl
-        f._icon_name = icon_name
-        f._fallback = fallback
-        f._active_style = active_style
-        f._base_bg = bg
-        self._icon_btns.append((f, icon_name))
-        return f
-
-    def _icon_button(self, cmd, tip, icon_name, fallback, side='left'):
-        f = self._make_icon_widget(self.toolbar, cmd, icon_name, fallback, size=32, active_style=False)
-        self._tool_frames.append((f, f._lbl, icon_name, fallback))
-        if side == 'left':
-            if self._first_left:
-                f.pack(side='left', padx=(8, 0), pady=4)
-                self._first_left = False
-            else:
-                f.pack(side='left', padx=0, pady=4)
-        else:
-            f.pack(side='right', padx=0, pady=4)
-        self._tooltips.append(self._tooltip(f, tip))
-        return f
-
-    def _tool_button(self, text, cmd, tip, icon_name=None, side='left'):
-        return self._icon_button(cmd, tip, icon_name or text, text, side)
-
-    def _tooltip(self, widget, text):
-        th = self.colors
-        tip = tk.Toplevel(self, bg=th['border'])
-        tip.withdraw()
-        tip.overrideredirect(True)
-        tip.attributes('-topmost', True)
-        lbl = tk.Label(tip, text=text, bg=th['tip_bg'], fg=th['tip_fg'],
-                       font=(pick_font(self.settings['body_font']), 9), padx=8, pady=4)
-        lbl.pack()
-
-        def show(e):
-            try:
-                if not widget.winfo_exists():
-                    return
-                tip.deiconify()
-                tip.geometry('+%d+%d' % (widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height() + 4))
-            except Exception:
-                pass
-        widget.bind('<Enter>', show)
-        widget.bind('<Leave>', lambda e: tip.withdraw())
-        tip._lbl = lbl
-        return tip
-
-    def hide_toolbar(self):
-        try:
-            self.toolbar.grid_remove()
-        except Exception:
-            pass
-        self.toolbar_hidden = True
-        try:
-            self.show_tb_btn.place(relx=1.0, x=-4, y=4, anchor='ne')
-            self.show_tb_btn.lift()
-        except Exception:
-            pass
-
-    def show_toolbar(self):
-        try:
-            self.show_tb_btn.place_forget()
-        except Exception:
-            pass
-        try:
-            self.toolbar.grid()
-            self.toolbar.lift()
-        except Exception:
-            pass
-        self.toolbar_hidden = False
-
-    def toggle_toolbar(self):
-        if getattr(self, 'toolbar_hidden', False):
-            self.show_toolbar()
-        else:
-            self.hide_toolbar()
-
     # ---------- 主体 ----------
     def _build_body(self):
         self.ws = Workspace(self, self)
         self._workspaces = [self.ws]
-        self.ws.grid(row=1, column=0, sticky='nsew')
-        self.rowconfigure(1, weight=1)
-        self.columnconfigure(0, weight=1)
+        self._setup_window(self.ws)
         self._empty = tk.Frame(self.ws.page_area, bg=self.colors['bg'])
         self._empty_lbl = tk.Label(self._empty, text=T('按 Ctrl+O 或点击「打开文件」选择一个 .md 文件'),
                                    fg=self.colors['muted'], bg=self.colors['bg'], font=('Microsoft YaHei UI', 11))
@@ -2442,53 +2898,22 @@ class App(tk.Tk):
         i18n.set_lang(lang)
         self.settings['lang'] = i18n.get_lang()
         save_settings(self.settings)
-        for t in getattr(self, '_tooltips', []):
-            try:
-                t.destroy()
-            except Exception:
-                pass
-        self._tooltips = []
-        if getattr(self, 'show_tb_btn', None) is not None:
-            try:
-                self.show_tb_btn.destroy()
-            except Exception:
-                pass
-            self.show_tb_btn = None
-        old_tb = self.toolbar
-        self._build_toolbar()
-        try:
-            old_tb.destroy()
-        except Exception:
-            pass
-        for ws in list(getattr(self, '_workspaces', [])):
-            try:
-                ws.on_language_changed()
-                for v in ws.doc_views():
-                    v.th = self.colors
-                    v.render(v.blocks, v.base_dir)
-            except Exception:
-                pass
+        for ws in self._workspaces:
+            ws.on_language_changed()
         self.apply_theme()
         for ws in list(getattr(self, '_workspaces', [])):
             self.on_workspace_changed(ws)
-        try:
-            self.protocol('WM_DELETE_WINDOW', self.on_close)
-        except Exception:
-            pass
 
-    def set_outline_visible(self, visible=None):
+    def set_outline_visible(self, visible=None, ws=None):
+        ws = ws or self.ws
         if visible is None:
-            visible = not bool(self.settings.get('outline_visible', True))
+            visible = not ws.outline_visible
+        ws.set_outline_visible(visible)
         self.settings['outline_visible'] = bool(visible)
         save_settings(self.settings)
-        for ws in list(getattr(self, '_workspaces', [])):
-            try:
-                ws.set_outline_visible(visible)
-            except Exception:
-                pass
 
     def toggle_outline(self):
-        self.set_outline_visible(not bool(self.settings.get('outline_visible', True)))
+        self.set_outline_visible()
 
     @property
     def status_label(self):
@@ -2502,7 +2927,7 @@ class App(tk.Tk):
         if entry is None:
             return
         ws.close_entry(entry)
-        if ws is not self.ws and not ws.tabs:
+        if not ws.tabs and len(self._workspaces) > 1:
             self._destroy_workspace(ws)
 
     def close_others_in(self, ws, keep):
@@ -2510,59 +2935,46 @@ class App(tk.Tk):
             if e is keep:
                 continue
             ws.close_entry(e)
-        if ws is not self.ws and not ws.tabs:
+        if not ws.tabs and len(self._workspaces) > 1:
             self._destroy_workspace(ws)
 
     def close_all_in(self, ws):
         for e in list(ws.tabs):
             ws.close_entry(e)
-        if ws is not self.ws and not ws.tabs:
+        if not ws.tabs and len(self._workspaces) > 1:
             self._destroy_workspace(ws)
 
     def _destroy_workspace(self, ws):
+        if ws not in self._workspaces:
+            return
+        if len(self._workspaces) == 1:
+            self.on_close()
+            return
         top = ws.winfo_toplevel()
         for v in ws.doc_views():
             self.remember_view(v)
-            for h in getattr(v, '_wv_hosts', []) or []:
-                try:
-                    h.close()
-                except Exception:
-                    pass
-            try:
-                v._wv_hosts = []
-            except Exception:
-                pass
-        self._workspaces = [w for w in self._workspaces if w is not ws]
-        if getattr(self, '_hl_ws', None) is ws:
+        if ws.zoom_job:
+            self.after_cancel(ws.zoom_job)
+        self._workspaces.remove(ws)
+        if self._hl_ws is ws:
             self._hl_ws = None
-        try:
-            if top is not self:
-                top.destroy()
-            else:
-                ws.destroy()
-        except Exception:
-            pass
+        if self.ws is ws:
+            self.activate(self._workspaces[-1])
+        if top is self:
+            # Tk 根窗口承载事件循环。隐藏它，其他窗口仍可独立使用。
+            self.withdraw()
+            ws.tools.destroy()
+            ws.destroy()
+        else:
+            top.destroy()
 
     def find_drop_workspace(self, x_root, y_root, exclude=None):
-        """返回鼠标所在的其它工作区（用于把标签从分离窗口拖回主窗口 / 其它窗口）。"""
-        try:
-            for ws in self._workspaces:
-                if ws is exclude or not ws.winfo_exists():
-                    continue
-                top = ws.winfo_toplevel()
-                try:
-                    st = top.state()
-                except Exception:
-                    st = 'normal'
-                if st in ('withdrawn', 'iconic'):
-                    continue
-                tx, ty = top.winfo_rootx(), top.winfo_rooty()
-                tw, th_ = top.winfo_width(), top.winfo_height()
-                if tx <= x_root <= tx + tw and ty <= y_root <= ty + th_:
-                    return ws
-        except Exception:
-            pass
-        return None
+        widget = self.winfo_containing(x_root, y_root)
+        if widget is None:
+            return None
+        top = widget.winfo_toplevel()
+        return next((w for w in self._workspaces
+                     if w is not exclude and w.winfo_toplevel() is top), None)
 
     def highlight_drop_workspace(self, ws):
         try:
@@ -2578,81 +2990,55 @@ class App(tk.Tk):
             pass
 
     def move_entry_to(self, src_ws, entry, dst_ws):
-        """把标签从一个工作区移到另一个工作区（跨窗口时重建视图）。"""
-        if entry is None or entry.get('view') is None or src_ws is dst_ws:
+        if (src_ws is dst_ws or dst_ws not in self._workspaces or
+                entry not in src_ws.tabs or not entry.get('view')):
             return
-        v = entry['view']
-        path = entry.get('path')
-        title = entry.get('title') or os.path.basename(path or '')
-        # 目标窗口已有同一文件 → 选中并关闭源
-        for e in dst_ws.tabs:
-            if path and e.get('path') == path:
-                src_ws.close_entry(entry)
-                dst_ws.select(e)
-                if src_ws is not self.ws and not src_ws.tabs:
-                    self._destroy_workspace(src_ws)
-                try:
-                    dst_ws.winfo_toplevel().lift()
-                except Exception:
-                    pass
-                return
-        data = (path, title, v.blocks, v.base_dir, getattr(v, 'line_count', 0), getattr(v, 'mtime', 0))
-        src_ws.close_entry(entry)
-        try:
-            nv = DocView(dst_ws.page_area, self)
-            nv.path, nv.blocks, nv.base_dir, nv.line_count, nv.mtime = data[0], data[2], data[3], data[4], data[5]
-            dst_ws.add_tab(nv, data[1], path=(os.path.normpath(path) if path else None), view=nv)
-            nv.render(nv.blocks, nv.base_dir)
-            dst_ws.update_status(nv)
-            dst_ws.refresh_outline(nv)
-            dst_ws.winfo_toplevel().lift()
-        except Exception as ex:
-            messagebox.showerror(APP_NAME, T('无法移回标签页：\n%s') % ex, parent=self)
-        if src_ws is not self.ws and not src_ws.tabs:
-            self._destroy_workspace(src_ws)
+        old = entry['view']
+        # Tk 不能更改控件的父窗口。先在目标窗口接好文档，再释放原标签。
+        new = DocView(dst_ws.page_area, self)
+        new.path, new.base_dir = old.path, old.base_dir
+        new.blocks, new.line_count, new.mtime = old.blocks, old.line_count, old.mtime
+        new._pending_anchor = old._pending_anchor
+        new.restore(old.top_fraction())
+        dst_ws.add_tab(new, entry['title'], path=entry['path'], view=new)
+        if new.blocks is not None:
+            new.render(new.blocks, new.base_dir)
+        if old._load or new.blocks is None:
+            self._load_view(new)
+        self.activate(dst_ws)
+        self.close_entry_in(src_ws, entry)
+        top = dst_ws.winfo_toplevel()
+        top.deiconify()
+        top.lift()
+        new.text.focus_set()
+
+    def merge_windows(self, src, dst):
+        active = src.active
+        entries = [e for e in src.tabs if e.get('view')]
+        for entry in entries:
+            self.move_entry_to(src, entry, dst)
+        if active and active.get('path'):
+            hit = self._find_tab(active['path'])
+            if hit:
+                dst.select(hit[1])
+        if src in self._workspaces and not src.doc_views():
+            self._destroy_workspace(src)
 
     def detach_entry(self, ws, entry):
-        if entry is None or entry.get('view') is None:
+        if entry not in ws.tabs or not entry.get('view'):
             return
-        v = entry['view']
-        data = (entry.get('path'), entry.get('title') or os.path.basename(entry.get('path') or ''),
-                v.blocks, v.base_dir, getattr(v, 'line_count', 0), getattr(v, 'mtime', 0))
-        ws.close_entry(entry)
-        if ws is not self.ws and not ws.tabs:
-            self._destroy_workspace(ws)
-        try:
-            top = tk.Toplevel(self)
-            top.title('%s - %s' % (data[1], APP_NAME))
-            top.geometry('980x700')
-            top.minsize(480, 320)
-            top.configure(bg=self.colors['winbg'])
-            try:
-                ic = make_app_icon()
-                if ic:
-                    top.iconphoto(False, ic)
-                    top._ic = ic
-            except Exception:
-                pass
-            dws = Workspace(top, self)
-            dws.pack(fill='both', expand=True)
-            self._workspaces.append(dws)
-            path, title, blocks, base_dir, line_count, mtime = data
-            nv = DocView(dws.page_area, self)
-            nv.path = path
-            nv.blocks = blocks
-            nv.base_dir = base_dir
-            nv.line_count = line_count
-            nv.mtime = mtime
-            dws.add_tab(nv, title, path=os.path.normpath(path), view=nv)
-            nv.render(nv.blocks, nv.base_dir)
-            dark_titlebar(top, self.is_dark)
-            dws.update_status(nv)
-            dws.refresh_outline(nv)
-            top.protocol('WM_DELETE_WINDOW', lambda w=dws: self._destroy_workspace(w))
-            top.bind('<Control-w>', lambda e, w=dws: self.close_entry_in(w, w.active))
-            top.bind('<Control-o>', lambda e: self.open_file())
-        except Exception as ex:
-            messagebox.showerror(APP_NAME, T('无法分离标签页：\n%s') % ex, parent=self)
+        top = tk.Toplevel(self)
+        top.geometry('980x700+%d+%d' % (ws.winfo_rootx() + 32, ws.winfo_rooty() + 8))
+        top.minsize(560, 400)
+        top.configure(bg=self.colors['winbg'])
+        target = Workspace(top, self)
+        target.zoom_delta = target.zoom_target = ws.zoom_delta
+        target.set_outline_visible(ws.outline_visible)
+        self._workspaces.append(target)
+        self._setup_window(target)
+        dark_titlebar(top, self.is_dark)
+        self.move_entry_to(ws, entry, target)
+        return target
 
     def current_view(self):
         if not getattr(self, 'ws', None) or not self.ws.active:
@@ -2661,10 +3047,10 @@ class App(tk.Tk):
         return v if isinstance(v, DocView) else None
 
     def _find_tab(self, path):
-        p = os.path.normpath(os.path.abspath(path))
+        p = os.path.normcase(os.path.abspath(path))
         for ws in self._workspaces:
             for e in ws.tabs:
-                if e.get('path') and e['path'] == p:
+                if e.get('path') and os.path.normcase(e['path']) == p:
                     return ws, e
         return None
 
@@ -2694,10 +3080,10 @@ class App(tk.Tk):
         hm = self._make_recent_menu(m)
         m.add_cascade(label=T('打开历史记录'), menu=hm)
         m.add_separator()
-        m.add_command(label=(T('隐藏标题索引') if self.settings.get('outline_visible', True) else T('显示标题索引')),
+        m.add_command(label=(T('隐藏标题索引') if self.ws.outline_visible else T('显示标题索引')),
                       command=self.toggle_outline)
-        m.add_command(label=(T('显示工具栏') if getattr(self, 'toolbar_hidden', False) else T('隐藏工具栏')),
-                      command=self.toggle_toolbar)
+        m.add_command(label=(T('显示工具栏') if self.ws.tools.toolbar_hidden else T('隐藏工具栏')),
+                      command=self.ws.tools.toggle_toolbar)
         m.add_separator()
         m.add_command(label=T('设置…'), command=self.show_settings)
         m.add_command(label=T('关于'), command=self.show_about)
@@ -2748,7 +3134,7 @@ class App(tk.Tk):
 
     def show_history_menu(self):
         m = self._make_recent_menu(self)
-        btn = getattr(self, 'history_btn', None)
+        btn = self.ws.tools.history_btn
         if btn is not None and btn.winfo_exists():
             x = btn.winfo_rootx()
             y = btn.winfo_rooty() + btn.winfo_height()
@@ -2788,9 +3174,10 @@ class App(tk.Tk):
 
     # ---------- 打开 / 关闭 ----------
     def open_file(self, path=None):
+        target = self.ws
         if not path:
             path = filedialog.askopenfilename(
-                title=T('打开 Markdown 文件'), parent=self,
+                title=T('打开 Markdown 文件'), parent=target.winfo_toplevel(),
                 initialdir=self.settings['last_dir'] or os.path.expanduser('~'),
                 filetypes=[(T('Markdown 文件'), '*.md *.markdown *.mdown *.mkd *.text'),
                            (T('所有文件'), '*.*')])
@@ -2803,51 +3190,67 @@ class App(tk.Tk):
         hit = self._find_tab(path)
         if hit:
             ws, e = hit
+            self.activate(ws)
             ws.select(e)
             try:
+                ws.winfo_toplevel().deiconify()
                 ws.winfo_toplevel().lift()
             except Exception:
                 pass
             return
-        try:
-            text = read_text(path)
-        except Exception as ex:
-            messagebox.showerror(APP_NAME, T('无法读取文件：\n%s') % ex, parent=self)
-            return
-        v = DocView(self.ws.page_area, self)
+        if target not in self._workspaces:
+            target = self.ws
+        v = DocView(target.page_area, self)
         v.path = path
         v.base_dir = os.path.dirname(path)
-        v.blocks = parse(text)
-        v.line_count = text.count('\n') + 1
-        v.mtime = os.path.getmtime(path)
-        name = os.path.basename(path)
-        self.settings['last_dir'] = os.path.dirname(path)
-        self.ws.add_tab(v, name, path=os.path.normpath(path), view=v)
-        v.render(v.blocks, v.base_dir)
+        v.blocks, v.line_count, v.mtime = None, 0, None
+        target.add_tab(v, os.path.basename(path), path=path, view=v)
         if self.settings.get('restore_pos', True):
-            frac = (self.settings.get('positions') or {}).get(os.path.normpath(path))
-            if frac:
-                v.restore(frac)
-        self._add_recent(os.path.normpath(path))
-        self.on_workspace_changed(self.ws)
+            v.restore((self.settings.get('positions') or {}).get(path, 0))
+        self._load_view(v)
+
+    def _load_view(self, v):
+        if v._load:
+            v._load.cancel()
+        v._load = self._reader.submit(load_document, v.path)
+        if v.blocks is None:
+            v.text.configure(background=v.th['bg'], foreground=v.th['muted'])
+            v.text.delete('1.0', 'end')
+            v.text.insert('end', '  …  ' + os.path.basename(v.path))
+
+        def poll():
+            if not v._load.done():
+                v._later('load', 12, poll)
+                return
+            job, v._load = v._load, None
+            first = v.blocks is None
+            ws = v.workspace
+            entry = next(e for e in ws.tabs if e.get('view') is v)
+            try:
+                blocks, lines, mtime = job.result()
+            except Exception as ex:
+                if first:
+                    ws.close_entry(entry)
+                    messagebox.showerror(APP_NAME, T('无法读取文件：\n%s') % ex, parent=self)
+                elif ws.active is entry:
+                    ws.status_label.configure(text=T('刷新失败：%s') % ex)
+                return
+            if first:
+                self.settings['last_dir'] = v.base_dir
+                self._add_recent(v.path)
+            else:
+                v.restore(v.top_fraction())
+            v.line_count, v.mtime = lines, mtime
+            v.render(blocks, v.base_dir)
+            if ws.active is entry:
+                ws.update_status(v)
+
+        v._later('load', 5, poll)
 
     def reload(self, force=False):
         v = self.current_view()
-        if not v:
-            return
-        try:
-            if force or os.path.getmtime(v.path) != v.mtime:
-                frac = v.top_fraction()
-                text = read_text(v.path)
-                v.blocks = parse(text)
-                v.line_count = text.count('\n') + 1
-                v.mtime = os.path.getmtime(v.path)
-                v.render(v.blocks, v.base_dir)
-                v.restore(frac)
-                if getattr(self, 'ws', None) is not None:
-                    self.ws.refresh_outline(v)
-        except Exception as ex:
-            self.status_label.configure(text=T('刷新失败：%s') % ex)
+        if v:
+            self._load_view(v)
 
     def cycle_tab(self, d):
         self.ws.cycle(d)
@@ -2866,18 +3269,11 @@ class App(tk.Tk):
     def on_close(self):
         self._closing = True
         try:
-            self.settings['geometry'] = self.geometry()
+            self.settings['geometry'] = self.ws.winfo_toplevel().geometry()
         except Exception:
             pass
         self._remember_all_positions()
         save_settings(self.settings)
-        for ws in list(getattr(self, '_workspaces', [])):
-            for v in ws.doc_views():
-                for h in getattr(v, '_wv_hosts', []) or []:
-                    try:
-                        h.close()
-                    except Exception:
-                        pass
         self.destroy()
 
     # ---------- 编辑器 / 链接 ----------
@@ -2917,29 +3313,30 @@ class App(tk.Tk):
                 if anchor:
                     v = self.current_view()
                     if v:
-                        v.after(100, lambda: v.jump_anchor(anchor))
+                        v.jump_anchor(anchor)
             else:
                 os.startfile(path)
             return
         self.status_label.configure(text=T('文件不存在：%s') % path)
 
     # ---------- 缩放 ----------
-    def zoom(self, d):
-        if d == 0:
-            self.zoom_delta = 0
-        else:
-            self.zoom_delta = max(-6, min(14, self.zoom_delta + d))
-        for ws in list(self._workspaces):
-            for v in ws.doc_views():
-                frac = v.top_fraction()
-                v._last_w = None
-                v.th = self.colors
-                v.render(v.blocks, v.base_dir)
-                v.restore(frac)
-        try:
-            self.ws.status_label.configure(text=T('字号 %d') % (self.settings['font_size'] + self.zoom_delta))
-        except Exception:
-            pass
+    def zoom(self, d, ws=None):
+        ws = ws or self.ws
+        target = max(-6, min(14, ws.zoom_target + d)) if d else 0
+        if target == ws.zoom_target:
+            return
+        ws.zoom_target = target
+        if not ws.zoom_job:
+            ws.zoom_job = self.after(16, self._apply_zoom, ws)
+
+    def _apply_zoom(self, ws):
+        ws.zoom_job = None
+        if ws not in self._workspaces or ws.zoom_target == ws.zoom_delta:
+            return
+        ws.zoom_delta = ws.zoom_target
+        if ws.active and ws.active.get('view'):
+            ws.active['view'].apply_font_zoom()
+        ws.status_label.configure(text=T('字号 %d') % (self.settings['font_size'] + ws.zoom_delta))
 
     # ---------- 打印 ----------
     def _set_status_msg(self, msg):
@@ -2970,8 +3367,10 @@ class App(tk.Tk):
             return None
         sent = False
         try:
-            rc = ctypes.windll.shell32.ShellExecuteW(None, 'print', out, None, None, 0)
-            sent = int(rc) > 32
+            execute = ctypes.windll.shell32.ShellExecuteW
+            execute.restype = ctypes.c_void_p
+            rc = execute(None, 'print', out, None, None, 0)
+            sent = bool(rc and rc > 32)
         except Exception:
             sent = False
         if sent:
@@ -3006,7 +3405,7 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(master)
         self.master_app = master
         self.title(T('设置'))
-        self.transient(master)
+        self.transient(master.ws.winfo_toplevel())
         self.grab_set()
         th, s = master.colors, master.settings
         self.configure(bg=th['winbg'])
@@ -3816,7 +4215,8 @@ class SettingsDialog(tk.Toplevel):
         except Exception:
             pass
 
-        m.zoom_delta = 0
+        for ws in m._workspaces:
+            ws.zoom_delta = ws.zoom_target = 0
         save_settings(s)
         if s.get('lang', 'zh') != old_lang:
             m.set_language(s.get('lang', 'zh'))
@@ -3833,7 +4233,7 @@ class AboutDialog(tk.Toplevel):
     def __init__(self, master):
         super().__init__(master)
         self.title(T('关于'))
-        self.transient(master)
+        self.transient(master.ws.winfo_toplevel())
         self.resizable(False, False)
         self.grab_set()
         th = master.colors
@@ -3861,7 +4261,7 @@ class AboutDialog(tk.Toplevel):
         self.bind('<Escape>', lambda e: self.destroy())
         self.bind('<Return>', lambda e: self.destroy())
         self.update_idletasks()
-        self.geometry('+%d+%d' % (master.winfo_rootx() + 160, master.winfo_rooty() + 140))
+        self.geometry('+%d+%d' % (master.ws.winfo_rootx() + 160, master.ws.winfo_rooty() + 140))
 
 
 def _global_excepthook(exc, cb, tb):
@@ -3883,6 +4283,18 @@ def _global_excepthook(exc, cb, tb):
 if __name__ == '__main__':
     sys.excepthook = _global_excepthook
     enable_dpi_awareness()
+    inbox = None
+    if os.name == 'nt':
+        from viewer_instance import FileInbox
+        try:
+            inbox = FileInbox()
+            if inbox.forward(sys.argv[1:]):
+                sys.exit(0)
+        except OSError:
+            # 本地目录不可用时仍能正常打开文档。
+            inbox = None
     app = App()
+    if inbox and inbox.owner:
+        app.receive_files(inbox)
     app.report_callback_exception = _global_excepthook
     app.mainloop()

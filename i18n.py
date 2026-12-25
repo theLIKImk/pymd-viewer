@@ -52,7 +52,8 @@ EN = {
     '关闭其他': 'Close others',
     '全部关闭': 'Close all',
     '分离到新窗口': 'Detach to new window',
-    '移回主窗口': 'Move to main window',
+    '移动标签到窗口': 'Move tab to window',
+    '合并窗口到': 'Merge window into',
     # ---------- 错误 / 提示 ----------
     ' - 发生错误': ' - Error',
     '无法打开文件：\n%s\n%s': 'Cannot open file:\n%s\n%s',

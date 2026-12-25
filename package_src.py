@@ -13,7 +13,13 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # 需要打包的文件（相对源码根目录）；目录会递归打包其中除缓存外的文件
 SRC_FILES = [
+    'LICENSE',
+    'README.md',
     'mdviewer.py',
+    'viewer_instance.py',
+    'windows_drop.py',
+    'test_viewer.py',
+    'big_test.md',
     'mdparse.py',
     'i18n.py',
     'webview2_host.py',
